@@ -540,10 +540,10 @@ impl Workbench {
         let action_widget = self.action_widget(window, cx);
         let hover = self.hover_widget(window, cx);
         let mut overlays: Vec<AnyElement> = Vec::new();
-        overlays.extend(quick_input.map(|widget| div().absolute().top_0().left_0().child(widget).into_any_element()));
-        overlays.extend(context_menu);
-        overlays.extend(dialog);
-        overlays.extend(action_widget);
+        overlays.extend(quick_input.map(|widget| super::webview_panels::over_webviews(div().absolute().top_0().left_0().child(widget))));
+        overlays.extend(context_menu.map(super::webview_panels::over_webviews));
+        overlays.extend(dialog.map(super::webview_panels::over_webviews));
+        overlays.extend(action_widget.map(super::webview_panels::over_webviews));
         overlays.extend(hover);
         overlays
     }
