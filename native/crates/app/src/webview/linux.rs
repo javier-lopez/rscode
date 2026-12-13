@@ -232,9 +232,9 @@ impl Offscreen {
                 (std::mem::replace(&mut state.hovered, hovered), state.pressed)
             };
             if hovered || pressed {
-                view.send_pointer(gdk::ffi::GDK_MOTION_NOTIFY, event.position - origin, 0, event.modifiers);
+                view.send_pointer(gdk_pointer(Pointer::Move { held: event.pressed_button }, event.modifiers), event.position - origin);
             } else if was_hovered {
-                view.send_pointer(gdk::ffi::GDK_LEAVE_NOTIFY, event.position - origin, 0, event.modifiers);
+                view.send_pointer(gdk_pointer(Pointer::Leave, event.modifiers), event.position - origin);
             }
         });
         let (view, boxes) = (self.clone(), hitboxes.clone());
@@ -245,21 +245,14 @@ impl Offscreen {
             cx.stop_propagation();
             view.take_keyboard();
             view.state.borrow_mut().pressed = true;
-            let button = gdk_button(event.button);
-            view.send_pointer(gdk::ffi::GDK_BUTTON_PRESS, event.position - origin, button, event.modifiers);
-            // GTK follows a second and a third press with its double and triple press events.
-            match event.click_count {
-                2 => view.send_pointer(gdk::ffi::GDK_DOUBLE_BUTTON_PRESS, event.position - origin, button, event.modifiers),
-                3 => view.send_pointer(gdk::ffi::GDK_TRIPLE_BUTTON_PRESS, event.position - origin, button, event.modifiers),
-                _ => {}
-            }
+            view.send_pointer(gdk_pointer(Pointer::Down { button: event.button }, event.modifiers), event.position - origin);
         });
         let view = self.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
             if phase != DispatchPhase::Bubble || !std::mem::take(&mut view.state.borrow_mut().pressed) {
                 return;
             }
-            view.send_pointer(gdk::ffi::GDK_BUTTON_RELEASE, event.position - origin, gdk_button(event.button), event.modifiers);
+            view.send_pointer(gdk_pointer(Pointer::Up { button: event.button }, event.modifiers), event.position - origin);
         });
         let (view, boxes) = (self.clone(), hitboxes);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
@@ -348,7 +341,8 @@ impl Offscreen {
         }
     }
 
-    fn send_pointer(&self, kind: gdk::ffi::GdkEventType, position: gpui::Point<Pixels>, button: u32, modifiers: gpui::Modifiers) {
+    fn send_pointer(&self, pointer: GdkPointer, position: gpui::Point<Pixels>) {
+        let GdkPointer { kind, button, state } = pointer;
         let Some(target) = self.web.window() else { return };
         let zoom = self.state.borrow().zoom;
         let (x, y) = (f64::from(f32::from(position.x)) * zoom, f64::from(f32::from(position.y)) * zoom);
@@ -359,7 +353,7 @@ impl Offscreen {
             match kind {
                 gdk::ffi::GDK_MOTION_NOTIFY => {
                     let motion = &mut (*event).motion;
-                    (motion.window, motion.send_event, motion.x, motion.y, motion.x_root, motion.y_root, motion.state) = (target.to_glib_full(), 1, x, y, x, y, gdk_state(modifiers));
+                    (motion.window, motion.send_event, motion.x, motion.y, motion.x_root, motion.y_root, motion.state) = (target.to_glib_full(), 1, x, y, x, y, state);
                 }
                 gdk::ffi::GDK_LEAVE_NOTIFY => {
                     let crossing = &mut (*event).crossing;
@@ -367,7 +361,7 @@ impl Offscreen {
                 }
                 _ => {
                     let press = &mut (*event).button;
-                    (press.window, press.send_event, press.x, press.y, press.x_root, press.y_root, press.button, press.state) = (target.to_glib_full(), 1, x, y, x, y, button, gdk_state(modifiers));
+                    (press.window, press.send_event, press.x, press.y, press.x_root, press.y_root, press.button, press.state) = (target.to_glib_full(), 1, x, y, x, y, button, state);
                 }
             }
             dispatch(event, false);
@@ -445,6 +439,48 @@ fn gdk_button(button: MouseButton) -> u32 {
         MouseButton::Right => 3,
         MouseButton::Navigate(gpui::NavigationDirection::Back) => 8,
         MouseButton::Navigate(gpui::NavigationDirection::Forward) => 9,
+    }
+}
+
+/// A GPUI pointer event over a view, as `listen` hands it to GTK.
+#[derive(Clone, Copy)]
+enum Pointer {
+    Move { held: Option<MouseButton> },
+    Leave,
+    Down { button: MouseButton },
+    Up { button: MouseButton },
+}
+
+/// The synthetic GDK event that hands WebKitGTK one pointer event: its type, its `button` field (presses and releases)
+/// and its `state`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GdkPointer {
+    kind: gdk::ffi::GdkEventType,
+    button: u32,
+    state: u32,
+}
+
+/// WebKitGTK reads the pressed buttons of a move from its state (WebEventFactory.cpp `pressedMouseButtons`), so a move
+/// with a button held carries that button's mask, or a drag is a hover and selects nothing; a release's state, as X
+/// reports it, still holds the button being released. A press is always a plain GDK_BUTTON_PRESS: WebKitGTK counts
+/// double and triple clicks itself (WebKitWebViewBase.cpp `ClickCounter`), and a GDK_2BUTTON_PRESS handed over outside
+/// GDK's queue would be counted again on top of the press before it.
+fn gdk_pointer(pointer: Pointer, modifiers: gpui::Modifiers) -> GdkPointer {
+    let modifiers = gdk_state(modifiers);
+    let (kind, button, held) = match pointer {
+        Pointer::Move { held } => (gdk::ffi::GDK_MOTION_NOTIFY, 0, held.map_or(0, |button| gdk_button_mask(gdk_button(button)))),
+        Pointer::Leave => (gdk::ffi::GDK_LEAVE_NOTIFY, 0, 0),
+        Pointer::Down { button } => (gdk::ffi::GDK_BUTTON_PRESS, gdk_button(button), 0),
+        Pointer::Up { button } => (gdk::ffi::GDK_BUTTON_RELEASE, gdk_button(button), gdk_button_mask(gdk_button(button))),
+    };
+    GdkPointer { kind, button, state: modifiers | held }
+}
+
+/// GDK's state mask for a held `button` (1 to 5; the navigation buttons have none).
+fn gdk_button_mask(button: u32) -> u32 {
+    match button {
+        1..=5 => gdk::ffi::GDK_BUTTON1_MASK << (button - 1),
+        _ => 0,
     }
 }
 
@@ -825,7 +861,10 @@ fn is_own_connection(table: &str, client: SocketAddrV4, proxy_port: u16, uid: u3
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
-    use super::is_own_connection;
+    use gpui::{Modifiers, MouseButton};
+    use gtk::gdk;
+
+    use super::{GdkPointer, Pointer, gdk_pointer, is_own_connection};
 
     fn loopback(last: u8, port: u16) -> SocketAddrV4 {
         SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, last), port)
@@ -846,5 +885,29 @@ mod tests {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0200007F:A2F0 0100007F:A2F0 01 00000000:00000000 00:00000000 00000000  1001        0 123 1\n   1: 0100007F:A2F0 0200007F:A2F0 01 00000000:00000000 00:00000000 00000000  1000        0 124 1\n";
         assert!(!is_own_connection(table, loopback(2, 0xA2F0), 0xA2F0, 1000));
         assert!(is_own_connection(table, loopback(2, 0xA2F0), 0xA2F0, 1001));
+    }
+
+    /// A drag selects text only if WebKitGTK sees the button held: each move with it down carries its mask (rscode#401).
+    #[test]
+    fn a_move_with_a_button_held_carries_its_mask() {
+        let shift = Modifiers { shift: true, ..Modifiers::default() };
+        assert_eq!(gdk_pointer(Pointer::Move { held: Some(MouseButton::Left) }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_MOTION_NOTIFY, button: 0, state: gdk::ffi::GDK_BUTTON1_MASK });
+        assert_eq!(gdk_pointer(Pointer::Move { held: Some(MouseButton::Right) }, shift), GdkPointer { kind: gdk::ffi::GDK_MOTION_NOTIFY, button: 0, state: gdk::ffi::GDK_BUTTON3_MASK | gdk::ffi::GDK_SHIFT_MASK });
+        assert_eq!(gdk_pointer(Pointer::Move { held: None }, shift), GdkPointer { kind: gdk::ffi::GDK_MOTION_NOTIFY, button: 0, state: gdk::ffi::GDK_SHIFT_MASK });
+    }
+
+    /// As X reports a release: its state still holds the button being released.
+    #[test]
+    fn a_release_holds_the_released_button_in_its_state() {
+        assert_eq!(gdk_pointer(Pointer::Up { button: MouseButton::Left }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_BUTTON_RELEASE, button: 1, state: gdk::ffi::GDK_BUTTON1_MASK });
+        assert_eq!(gdk_pointer(Pointer::Up { button: MouseButton::Navigate(gpui::NavigationDirection::Back) }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_BUTTON_RELEASE, button: 8, state: 0 });
+    }
+
+    /// Every press, the second and third of a double or triple click too, is one plain GDK_BUTTON_PRESS: WebKitGTK counts
+    /// the clicks itself, and a GDK_2BUTTON_PRESS on top made a double click a triple one (rscode#401).
+    #[test]
+    fn a_press_is_a_plain_press_with_the_buttons_state_before_it() {
+        assert_eq!(gdk_pointer(Pointer::Down { button: MouseButton::Left }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_BUTTON_PRESS, button: 1, state: 0 });
+        assert_eq!(gdk_pointer(Pointer::Down { button: MouseButton::Middle }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_BUTTON_PRESS, button: 2, state: 0 });
     }
 }
