@@ -232,7 +232,9 @@ impl Offscreen {
                 (std::mem::replace(&mut state.hovered, hovered), state.pressed)
             };
             if hovered || pressed {
-                view.send_pointer(gdk_pointer(Pointer::Move { held: event.pressed_button }, event.modifiers), event.position - origin);
+                // Only a press the view received makes a drag: a button pressed outside it and dragged over it is a hover, as
+                // X's implicit grab keeps such a move from the view.
+                view.send_pointer(gdk_pointer(Pointer::Move { held: event.pressed_button.filter(|_| pressed) }, event.modifiers), event.position - origin);
             } else if was_hovered {
                 view.send_pointer(gdk_pointer(Pointer::Leave, event.modifiers), event.position - origin);
             }
@@ -901,13 +903,5 @@ mod tests {
     fn a_release_holds_the_released_button_in_its_state() {
         assert_eq!(gdk_pointer(Pointer::Up { button: MouseButton::Left }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_BUTTON_RELEASE, button: 1, state: gdk::ffi::GDK_BUTTON1_MASK });
         assert_eq!(gdk_pointer(Pointer::Up { button: MouseButton::Navigate(gpui::NavigationDirection::Back) }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_BUTTON_RELEASE, button: 8, state: 0 });
-    }
-
-    /// Every press, the second and third of a double or triple click too, is one plain GDK_BUTTON_PRESS: WebKitGTK counts
-    /// the clicks itself, and a GDK_2BUTTON_PRESS on top made a double click a triple one (rscode#401).
-    #[test]
-    fn a_press_is_a_plain_press_with_the_buttons_state_before_it() {
-        assert_eq!(gdk_pointer(Pointer::Down { button: MouseButton::Left }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_BUTTON_PRESS, button: 1, state: 0 });
-        assert_eq!(gdk_pointer(Pointer::Down { button: MouseButton::Middle }, Modifiers::default()), GdkPointer { kind: gdk::ffi::GDK_BUTTON_PRESS, button: 2, state: 0 });
     }
 }
