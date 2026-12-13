@@ -73,7 +73,14 @@ pub fn pump_gtk(cx: &mut App) {
             return;
         }
         let Some(view) = live_views().into_iter().find(|view| view.state.borrow().keyboard && view.state.borrow().window == Some(Window::window_handle(window))) else { return };
-        if view.send_key(&event.keystroke) {
+        if is_paste_key(&event.keystroke) && paste_events_lack_images() {
+            // The key reaches the view only once the clipboard is known to hold no image (`paste`).
+            let keystroke = event.keystroke.clone();
+            view.paste(move |view| {
+                view.send_key(&keystroke);
+            });
+            cx.stop_propagation();
+        } else if view.send_key(&event.keystroke) {
             cx.stop_propagation();
         }
     })
@@ -401,6 +408,33 @@ impl Offscreen {
         }
     }
 
+    /// Pastes the clipboard's image into the page when it holds one, else runs `otherwise`, the paste as it was.
+    /// WebKitGTK before 2.54 hands a DOM paste event no clipboard image (`paste_events_lack_images`), so the image goes
+    /// in by script: a PNG file in a paste event dispatched at the focused element of the content frame
+    /// (`paste_image_script`).
+    fn paste(self: &Rc<Self>, otherwise: impl FnOnce(&Self) + 'static) {
+        if !paste_events_lack_images() {
+            otherwise(self);
+            return;
+        }
+        let clipboard = gtk::Clipboard::get(&gdk::Atom::intern("CLIPBOARD"));
+        let view = Rc::downgrade(self);
+        clipboard.request_contents(&gdk::Atom::intern("TARGETS"), move |clipboard, targets| {
+            let Some(this) = view.upgrade() else { return };
+            if !targets.targets_include_image(false) {
+                otherwise(&this);
+                return;
+            }
+            clipboard.request_image(move |_, image| {
+                let Some(this) = view.upgrade() else { return };
+                match image.and_then(|image| image.save_to_bufferv("png", &[]).ok()) {
+                    Some(png) => this.web.evaluate_javascript(&paste_image_script(&png), None, None, None::<&gio::Cancellable>, |_| {}),
+                    None => otherwise(&this),
+                }
+            });
+        });
+    }
+
     /// Presses and releases `keystroke` in the view; false for a key GTK has no key value for.
     fn send_key(&self, keystroke: &Keystroke) -> bool {
         let Some(keyval) = gdk_keyval(keystroke) else { return false };
@@ -490,6 +524,37 @@ fn gdk_keyval(keystroke: &Keystroke) -> Option<u32> {
     keyval_from_name(named)
 }
 
+/// Ctrl+V and Shift+Insert, the keys WebKitGTK pastes on.
+fn is_paste_key(keystroke: &Keystroke) -> bool {
+    (keystroke.modifiers == gpui::Modifiers::control() && keystroke.key == "v") || (keystroke.modifiers == gpui::Modifiers::shift() && keystroke.key == "insert")
+}
+
+/// Before 2.54 WebKitGTK exposes the clipboard's files and images to a DOM paste event on Cocoa only (WebKit 4b76c46
+/// lifted it), so a paste event in a WebKitGTK page never carries a clipboard image.
+fn paste_events_lack_images() -> bool {
+    // SAFETY: pure version queries.
+    let version = unsafe { (webkit2gtk::ffi::webkit_get_major_version(), webkit2gtk::ffi::webkit_get_minor_version()) };
+    version < (2, 54)
+}
+
+/// The script, run in the host page, that pastes `png` as a file: a paste event, made in the realm of the content frame
+/// (`active-frame`, upstream's pre/index.html), dispatched at the element with the focus there, as a paste of an image
+/// copied in a browser would be.
+fn paste_image_script(png: &[u8]) -> String {
+    let png = glib::base64_encode(png);
+    format!(
+        r#"(() => {{
+  const frame = document.getElementById('active-frame');
+  const w = frame ? frame.contentWindow : window;
+  let target = w.document.activeElement || w.document.body;
+  while (target.shadowRoot && target.shadowRoot.activeElement) target = target.shadowRoot.activeElement;
+  const data = new w.DataTransfer();
+  data.items.add(new w.File([Uint8Array.from(w.atob('{png}'), c => c.charCodeAt(0))], 'image.png', {{ type: 'image/png' }}));
+  target.dispatchEvent(new w.ClipboardEvent('paste', {{ clipboardData: data, bubbles: true, cancelable: true, composed: true }}));
+}})()"#
+    )
+}
+
 /// `gdk_keyval_from_name`, `None` for GDK_KEY_VoidSymbol.
 fn keyval_from_name(name: &str) -> Option<u32> {
     let name = std::ffi::CString::new(name).ok()?;
@@ -560,12 +625,13 @@ impl Native {
         self.release_keyboard();
     }
 
-    /// WebKitGTK's editing commands in the page, as Ctrl+C runs them, for the reason macos.rs gives.
+    /// WebKitGTK's editing commands in the page, as Ctrl+C runs them, for the reason macos.rs gives; a paste takes the
+    /// clipboard's image when it holds one (`Offscreen::paste`).
     pub(super) fn edit_command(&self, command: &str) {
         let command = match command {
             "cut" => "Cut",
             "copy" => "Copy",
-            "paste" => "Paste",
+            "paste" => return self.view.paste(|view| view.web.execute_editing_command("Paste")),
             "selectAll" => "SelectAll",
             "undo" => "Undo",
             "redo" => "Redo",
