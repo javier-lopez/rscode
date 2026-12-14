@@ -28,7 +28,7 @@ use gtk::{gdk, gio, glib};
 use openssl::pkey::PKey;
 use openssl::ssl::{Ssl, SslContext, SslMethod};
 use openssl::x509::X509;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 pub use std::rc::Rc as Retained;
 use webkit2gtk::{
     NetworkProxyMode, NetworkProxySettings, SecurityManagerExt, SettingsExt, UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript, UserScriptInjectionTime, WebContext, WebContextExt, WebInspectorExt,
@@ -61,7 +61,64 @@ fn init_gtk() -> bool {
     if !gtk::is_initialized() && crate::guess_compositor() == "X11" {
         gdk::set_allowed_backends("x11");
     }
-    gtk::init().is_ok()
+    if gtk::init().is_err() {
+        return false;
+    }
+    follow_popups_to_anchors();
+    true
+}
+
+/// Keeps GTK's popups of the views (WebKit's `title` tooltip, its `<select>` list) transient for the view's anchor.
+///
+/// GTK makes such a popup transient for the view's toplevel, the offscreen window, and places it with
+/// `gdk_window_move_to_rect` from that parent. GDK takes no parent of another backend (gdkwindow.c
+/// `gdk_window_set_transient_for` returns when the two windows' impl classes differ: X11 and offscreen), so the popup
+/// kept none, `gdk_window_move_to_rect` returned on its `window->transient_for` assertion, and the popup mapped at the
+/// screen's top left. GTK sets the GDK parent when the popup is realized and when its GTK parent changes
+/// (gtkwindow.c `gtk_window_realize`, `gtk_window_set_transient_for`, which notifies `transient-for` after); after
+/// each, a popup transient for a view's offscreen window is made transient for its anchor instead, an X window at the
+/// view's origin, so the popup's rectangle, in offscreen coordinates, is the same from it. Every window GTK realizes
+/// goes through an emission hook of `realize` (run after GtkWindow's own handler, `realize` being RUN_FIRST), which
+/// also follows its `transient-for` from then on (`notify` takes no emission hook: G_SIGNAL_NO_HOOKS). GtkMenu
+/// (WebKit's context menu) needs none of this: it takes the embedder of an offscreen window itself (gtkmenu.c
+/// `gtk_menu_position`).
+fn follow_popups_to_anchors() {
+    unsafe extern "C" fn realized(_hint: *mut glib::gobject_ffi::GSignalInvocationHint, _count: std::ffi::c_uint, values: *const glib::gobject_ffi::GValue, _data: glib::ffi::gpointer) -> glib::ffi::gboolean {
+        // SAFETY: the first value of an emission is its instance, the GtkWidget being realized.
+        let object: glib::Object = unsafe { glib::translate::from_glib_none(glib::gobject_ffi::g_value_get_object(values)) };
+        if let Ok(popup) = object.downcast::<gtk::Window>() {
+            anchor_popup(&popup);
+            // SAFETY: a key of this function's own, read and written as `bool` only.
+            let first = unsafe {
+                let first = popup.data::<bool>("rscode-follows-anchor").is_none();
+                popup.set_data("rscode-follows-anchor", true);
+                first
+            };
+            if first {
+                popup.connect_transient_for_notify(anchor_popup);
+            }
+        }
+        glib::ffi::GTRUE
+    }
+    // SAFETY: a signal of a live type, and a hook that lives as long as the process.
+    unsafe {
+        let realize = glib::gobject_ffi::g_signal_lookup(c"realize".as_ptr(), gtk::ffi::gtk_widget_get_type());
+        glib::gobject_ffi::g_signal_add_emission_hook(realize, 0, Some(realized), std::ptr::null_mut(), None);
+    }
+}
+
+/// Makes `popup`'s GDK window transient for the anchor of the view whose offscreen window `popup` is transient for, and
+/// unless it is a tooltip, hands it the pointer GPUI may hold (`Anchor::release_gpui_pointer`).
+fn anchor_popup(popup: &gtk::Window) {
+    let (Some(parent), Some(window)) = (popup.transient_for(), popup.window()) else { return };
+    let Some(view) = live_views().into_iter().find(|view| view.window.upcast_ref::<gtk::Window>() == &parent) else { return };
+    if let Some(anchor) = &view.state.borrow().anchor {
+        window.set_transient_for(anchor.window.upcast_ref::<gdk::Window>());
+        // A tooltip takes no grab; a list or a menu does, right after (`release_gpui_pointer`).
+        if popup.type_hint() != gdk::WindowTypeHint::Tooltip {
+            anchor.release_gpui_pointer();
+        }
+    }
 }
 
 /// Runs GTK's pending events from GPUI's loop, which has no glib main context to share, then uploads what the views
@@ -179,6 +236,30 @@ struct OffscreenState {
     keyboard: bool,
     hovered: bool,
     pressed: bool,
+    /// Where the view sits in GPUI's X window, for GTK's popups; `None` off X11.
+    anchor: Option<Anchor>,
+}
+
+/// The offscreen window's embedder: an unmapped 1x1 X window, a child of GPUI's X window at the view's origin.
+///
+/// GTK places every popup it opens from the view (the `title` tooltip, a `<select>` list, the context menu, a
+/// `<datalist>`'s suggestions, the input method's candidates) from the root coordinates and the pointer of the view's
+/// toplevel. An offscreen toplevel without an embedder has neither: its root coordinates are its own and its pointer is
+/// (0, 0) (gdkoffscreenwindow.c `get_root_coords`, `get_device_state`), so those popups opened at the screen's top
+/// left. Through the embedder both come from X. The embedder sits where the view's origin is, so offscreen and embedder
+/// coordinates are the same (`to-embedder` and `from-embedder` are the identity): gtktooltip.c `gtk_tooltip_position`
+/// reads the pointer from the effective toplevel, the embedder, and places the tooltip from the offscreen window, and
+/// an embedder with its own origin would shift every tooltip by the view's offset in the window. GDK takes the anchor as
+/// a toplevel (`foreign_new_for_display` parents a window it does not know, GPUI's, to the root window), so the effective
+/// toplevel stops at it. Unmapped, it takes no input and draws nothing.
+struct Anchor {
+    /// GPUI's X window, its parent.
+    parent: xlib::Window,
+    /// GPUI's XCB connection, which holds the pointer while a button pressed in GPUI's window is down.
+    gpui_connection: std::ptr::NonNull<std::ffi::c_void>,
+    window: gdkx11::X11Window,
+    /// Its position in GPUI's window, in X pixels.
+    position: (i32, i32),
 }
 
 impl Drop for Offscreen {
@@ -186,7 +267,86 @@ impl Drop for Offscreen {
         if let Some((texture, _)) = self.state.get_mut().texture.take() {
             texture.remove();
         }
+        if let Some(anchor) = self.state.get_mut().anchor.take() {
+            self.set_embedder(None);
+            anchor.destroy();
+        }
     }
+}
+
+impl Anchor {
+    /// A new anchor in `parent` at `position`; `None` if X refused it (GPUI's window was gone).
+    fn new(display: &gdkx11::X11Display, parent: xlib::Window, gpui_connection: std::ptr::NonNull<std::ffi::c_void>, position: (i32, i32)) -> Option<Self> {
+        // SAFETY: the display's own Xlib connection, a window id from GPUI's live X window; X errors are trapped, and the
+        // trap's pop syncs before the new id is wrapped.
+        unsafe {
+            let xdisplay = gdkx11::ffi::gdk_x11_display_get_xdisplay(display.to_glib_none().0);
+            display.error_trap_push();
+            // Depth, visual and border from the parent (0, null): an InputOutput window, so GDK may make surfaces
+            // similar to it (the offscreen window's surface is made similar to its embedder).
+            let window = xlib::XCreateWindow(xdisplay, parent, position.0, position.1, 1, 1, 0, 0, xlib::InputOutput as u32, std::ptr::null_mut(), 0, std::ptr::null_mut());
+            // GDK learns of its end, with GPUI's window, through DestroyNotify, and stops using it.
+            xlib::XSelectInput(xdisplay, window, xlib::StructureNotifyMask);
+            if display.error_trap_pop() != 0 || window == 0 {
+                return None;
+            }
+            Some(Anchor { parent, gpui_connection, window: gdkx11::X11Window::foreign_new_for_display(display, window), position })
+        }
+    }
+
+    fn move_to(&mut self, position: (i32, i32)) {
+        if self.position == position {
+            return;
+        }
+        self.position = position;
+        let Ok(display) = self.window.upcast_ref::<gdk::Window>().display().downcast::<gdkx11::X11Display>() else { return };
+        // SAFETY: the anchor's own X window on the display's connection; an error (the window is gone) is trapped.
+        unsafe {
+            display.error_trap_push();
+            xlib::XMoveWindow(gdkx11::ffi::gdk_x11_display_get_xdisplay(display.to_glib_none().0), self.window.xid(), position.0, position.1);
+            display.error_trap_pop_ignored();
+        }
+    }
+
+    /// Ends GPUI's hold on the pointer, so a popup of the view can take it.
+    ///
+    /// A press in GPUI's window grabs the pointer for GPUI's X client until the button is released (X's implicit grab),
+    /// and GTK's grab from its own connection fails meanwhile (AlreadyGrabbed). WebKit opens a `<select>` list while
+    /// handling the press, and when `gdk_seat_grab` fails GDK hides the list it had just shown (WebPopupMenuProxyGtk.cpp
+    /// `showPopupMenu`), so the list never opened. GPUI gives the pointer away the same way before the window manager
+    /// moves its window (`send_moveresize`). GPUI then misses that button's release; it reads the held buttons of each
+    /// move from X's state, so its next move carries none.
+    fn release_gpui_pointer(&self) {
+        // SAFETY: GPUI's own XCB connection, open as long as its X client, which is the process's; the wrapper made here
+        // does not close it.
+        let connection = unsafe { x11rb::xcb_ffi::XCBConnection::from_raw_xcb_connection(self.gpui_connection.as_ptr(), false) };
+        let released = connection.map_err(|error| error.to_string()).and_then(|connection| {
+            let cookie = x11rb::protocol::xproto::ConnectionExt::ungrab_pointer(&connection, x11rb::CURRENT_TIME).map_err(|error| error.to_string())?;
+            cookie.check().map_err(|error| error.to_string())
+        });
+        if let Err(error) = released {
+            eprintln!("[webview] X11 UngrabPointer for a webview popup: {error}");
+        }
+    }
+
+    /// Destroys the X window; `gdk_window_destroy` would only unmap a foreign window and ask it to close.
+    fn destroy(self) {
+        let Ok(display) = self.window.upcast_ref::<gdk::Window>().display().downcast::<gdkx11::X11Display>() else { return };
+        // SAFETY: as in `move_to`.
+        unsafe {
+            display.error_trap_push();
+            xlib::XDestroyWindow(gdkx11::ffi::gdk_x11_display_get_xdisplay(display.to_glib_none().0), self.window.xid());
+            display.error_trap_pop_ignored();
+        }
+    }
+}
+
+/// The anchor's position for a view whose frame starts at `origin` (GPUI pixels) in a window of `scale`: X pixels, rounded
+/// as `show` rounds the shown part. The offscreen window's coordinates are GTK pixels, GPUI's times the zoom, and X's
+/// are GTK's times GTK's scale, so from the anchor's origin they are the same: both are GPUI's times GPUI's scale.
+fn anchor_position(origin: gpui::Point<Pixels>, scale: f32) -> (i32, i32) {
+    let device = |pixels: Pixels| (f32::from(pixels) * scale).round() as i32;
+    (device(origin.x), device(origin.y))
 }
 
 impl Offscreen {
@@ -211,6 +371,20 @@ impl Offscreen {
             false
         });
         view.window.show_all();
+        // The anchor sits at the view's origin, so offscreen and embedder coordinates are the same.
+        if let Some(offscreen) = view.window.window() {
+            for signal in ["to-embedder", "from-embedder"] {
+                offscreen.connect_local(signal, false, |values| {
+                    let (Ok(x), Ok(y)) = (values[1].get::<f64>(), values[2].get::<f64>()) else { return None };
+                    // SAFETY: the signal's last two arguments are the `gdouble *` it reads the answer from.
+                    unsafe {
+                        *(glib::gobject_ffi::g_value_get_pointer(values[3].to_glib_none().0) as *mut f64) = x;
+                        *(glib::gobject_ffi::g_value_get_pointer(values[4].to_glib_none().0) as *mut f64) = y;
+                    }
+                    None
+                });
+            }
+        }
         VIEWS.with(|views| views.borrow_mut().push(Rc::downgrade(&view)));
         view
     }
@@ -227,6 +401,7 @@ impl Offscreen {
             self.window.resize(width, height);
         }
         let device = |pixels: Pixels| DevicePixels((f32::from(pixels) * scale).round() as i32);
+        self.anchor(window, anchor_position(frame.origin, scale));
         let visible = clip.intersect(&frame);
         let shown = Bounds::new(point(device(visible.origin.x - frame.origin.x), device(visible.origin.y - frame.origin.y)), size(device(visible.size.width), device(visible.size.height)));
         {
@@ -266,6 +441,31 @@ impl Offscreen {
         // A deferred element is drawn laid out, as `gpui::deferred` lays out its child before deferring it.
         element.layout_as_root(clip.size.into(), window, cx);
         window.defer_draw(element, clip.origin, 1, None);
+    }
+
+    /// Keeps the view's anchor in its GPUI window at `position`, a new one when the view moved to another window.
+    fn anchor(&self, window: &Window, position: (i32, i32)) {
+        let Some(parent) = gpui_x_window(window) else { return };
+        let mut state = self.state.borrow_mut();
+        if let Some(anchor) = state.anchor.as_mut().filter(|anchor| anchor.parent == parent && !anchor.window.upcast_ref::<gdk::Window>().is_destroyed()) {
+            anchor.move_to(position);
+            return;
+        }
+        let display = gdk::Display::default().and_then(|display| display.downcast::<gdkx11::X11Display>().ok());
+        let anchor = display.zip(gpui_x_connection(window)).and_then(|(display, connection)| Anchor::new(&display, parent, connection, position));
+        // The new embedder goes in before the old one's X window goes away.
+        self.set_embedder(anchor.as_ref());
+        if let Some(old) = std::mem::replace(&mut state.anchor, anchor) {
+            old.destroy();
+        }
+    }
+
+    /// Makes `anchor` the offscreen window's embedder, or leaves it without one.
+    fn set_embedder(&self, anchor: Option<&Anchor>) {
+        let Some(offscreen) = self.window.window() else { return };
+        let embedder = anchor.map(|anchor| anchor.window.upcast_ref::<gdk::Window>());
+        // SAFETY: GDK takes a NULL embedder as none (gdkoffscreenwindow.c), and refs the one it keeps.
+        unsafe { gdk::ffi::gdk_offscreen_window_set_embedder(offscreen.to_glib_none().0, embedder.to_glib_none().0) };
     }
 
     /// Hands GTK the pointer over the view's hitboxes, and while a button is held, everywhere.
@@ -466,6 +666,33 @@ impl Offscreen {
     }
 }
 
+/// Gives a synthesized pointer event the root coordinates X gives a real one (`x_root`, WebKit's `globalPosition`, a
+/// page's `screenX`): its window's origin on the screen, which GDK answers through the view's anchor where it has one,
+/// plus its coordinates in that window.
+///
+/// # Safety
+/// `event` is a live event, its window set.
+unsafe fn set_root_coords(event: *mut gdk::ffi::GdkEvent) {
+    // SAFETY: the caller's live event; each union member is written only for its own event types.
+    unsafe {
+        let (mut x, mut y) = (0., 0.);
+        let window = (*event).any.window;
+        if window.is_null() || gdk::ffi::gdk_event_get_coords(event, &mut x, &mut y) == glib::ffi::GFALSE {
+            return;
+        }
+        let (mut origin_x, mut origin_y) = (0, 0);
+        gdk::ffi::gdk_window_get_root_coords(window, 0, 0, &mut origin_x, &mut origin_y);
+        let root = (x + f64::from(origin_x), y + f64::from(origin_y));
+        match (*event).any.type_ {
+            gdk::ffi::GDK_MOTION_NOTIFY => ((*event).motion.x_root, (*event).motion.y_root) = root,
+            gdk::ffi::GDK_BUTTON_PRESS | gdk::ffi::GDK_DOUBLE_BUTTON_PRESS | gdk::ffi::GDK_TRIPLE_BUTTON_PRESS | gdk::ffi::GDK_BUTTON_RELEASE => ((*event).button.x_root, (*event).button.y_root) = root,
+            gdk::ffi::GDK_ENTER_NOTIFY | gdk::ffi::GDK_LEAVE_NOTIFY => ((*event).crossing.x_root, (*event).crossing.y_root) = root,
+            gdk::ffi::GDK_SCROLL => ((*event).scroll.x_root, (*event).scroll.y_root) = root,
+            _ => {}
+        }
+    }
+}
+
 /// Hands `event` to GTK, with the seat's keyboard or pointer as its device (a headless compositor has no seat), then
 /// frees it.
 ///
@@ -478,6 +705,9 @@ unsafe fn dispatch(event: *mut gdk::ffi::GdkEvent, keyboard: bool) {
     unsafe {
         if let Some(device) = device {
             gdk::ffi::gdk_event_set_device(event, device.to_glib_none().0);
+        }
+        if !keyboard {
+            set_root_coords(event);
         }
         gtk::ffi::gtk_main_do_event(event);
         gdk::ffi::gdk_event_free(event);
@@ -805,6 +1035,14 @@ pub fn gpui_x_window(window: &Window) -> Option<xlib::Window> {
     }
 }
 
+/// GPUI's XCB connection for `window`, on X11.
+fn gpui_x_connection(window: &Window) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+    match HasDisplayHandle::display_handle(window).ok()?.as_raw() {
+        RawDisplayHandle::Xcb(handle) => handle.connection,
+        _ => None,
+    }
+}
+
 /// The proxy's certificate, for the view's context to trust, and the TLS context serving it, made once per process.
 /// OpenSSL serves it: GnuTLS, glib-networking's backend, refuses a resource host's SNI (`file+.vscode-resource...`).
 fn proxy_certificate() -> (gio::TlsCertificate, SslContext) {
@@ -961,6 +1199,31 @@ mod tests {
 
     fn loopback(last: u8, port: u16) -> SocketAddrV4 {
         SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, last), port)
+    }
+
+    /// GTK places a popup at the offscreen window's coordinates of the pointer, read from the anchor: a point of the view
+    /// must be the same point from both, so the anchor sits at the view's origin in X pixels, scrolled out of the window
+    /// (a notebook's back layer) included.
+    #[test]
+    fn a_point_of_the_view_is_the_same_point_from_its_anchor() {
+        use gpui::{point, px};
+
+        use super::anchor_position;
+
+        for (scale, gtk_scale) in [(1., 1), (1.5, 1), (2., 2), (2., 1)] {
+            let zoom = f64::from(scale) / f64::from(gtk_scale);
+            for origin in [point(px(0.), px(0.)), point(px(300.), px(35.)), point(px(1201.5), px(-640.25))] {
+                let (anchor_x, anchor_y) = anchor_position(origin, scale);
+                for pointer in [point(px(10.), px(20.)), point(px(250.5), px(77.))] {
+                    // The pointer as the offscreen window sees it (`send_pointer`): GTK pixels from the view's origin.
+                    let offscreen = (f64::from(f32::from(pointer.x)) * zoom, f64::from(f32::from(pointer.y)) * zoom);
+                    // The pointer as X reports it from the anchor, in GDK's pixels.
+                    let x = |gpui: f32| (gpui * scale).round();
+                    let from_anchor = ((f64::from(x(f32::from(origin.x + pointer.x))) - f64::from(anchor_x)) / f64::from(gtk_scale), (f64::from(x(f32::from(origin.y + pointer.y))) - f64::from(anchor_y)) / f64::from(gtk_scale));
+                    assert!((offscreen.0 - from_anchor.0).abs() <= 1. && (offscreen.1 - from_anchor.1).abs() <= 1., "scale {scale}, origin {origin:?}, pointer {pointer:?}: {offscreen:?} != {from_anchor:?}");
+                }
+            }
+        }
     }
 
     #[test]
