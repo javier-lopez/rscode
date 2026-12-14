@@ -779,8 +779,8 @@ impl Render for Workbench {
             .children(profile_icon_picker)
             // The quick input lives in the workbench container, inside the window border as the grid.
             .children(quick_input.map(|widget| webview_panels::over_webviews(div().absolute().left(px(inset)).top(px(inset)).child(widget))))
-            .children(notifications)
-            .children(accessible_view)
+            .children(notifications.map(webview_panels::over_webviews))
+            .children(accessible_view.map(webview_panels::over_webviews))
             .children(context_menu.map(webview_panels::over_webviews))
             .children(dialog.map(webview_panels::over_webviews))
             .children(action_widget.map(webview_panels::over_webviews))

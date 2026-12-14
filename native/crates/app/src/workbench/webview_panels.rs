@@ -993,7 +993,8 @@ pub(super) fn keystroke(data: &Value) -> Option<Keystroke> {
     Some(Keystroke { modifiers, key, key_char: None })
 }
 
-/// An overlay (quick input, menu, dialog, action widget) over the webviews: where GPUI draws them, deferred above their
+/// An overlay (quick input, notifications, accessible view, menu, dialog, action widget, an auxiliary window's hover)
+/// over the webviews: where GPUI draws them, deferred above their
 /// priority-1 draws (`webview::DRAWN_BY_GPUI`), as the hover is; elsewhere as it is, the native views hiding under it
 /// (`Workbench::webview_covered`).
 pub(super) fn over_webviews(overlay: impl IntoElement) -> gpui::AnyElement {

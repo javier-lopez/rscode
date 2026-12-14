@@ -544,7 +544,8 @@ impl Workbench {
         overlays.extend(context_menu.map(super::webview_panels::over_webviews));
         overlays.extend(dialog.map(super::webview_panels::over_webviews));
         overlays.extend(action_widget.map(super::webview_panels::over_webviews));
-        overlays.extend(hover);
+        // As the main window's, above the overlays it belongs to (a dialog's close button) and the webviews.
+        overlays.extend(hover.map(super::webview_panels::over_webviews));
         overlays
     }
 
