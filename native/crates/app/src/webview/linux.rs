@@ -72,7 +72,7 @@ pub fn pump_gtk(cx: &mut App) {
         if PAGE_KEY.get() {
             return;
         }
-        let Some(view) = live_views().into_iter().find(|view| view.state.borrow().keyboard && view.state.borrow().window == Some(Window::window_handle(window))) else { return };
+        let Some(view) = keyboard_view(window) else { return };
         if view.send_key(&event.keystroke) {
             cx.stop_propagation();
         }
@@ -113,9 +113,15 @@ pub fn page_takes_keystroke(keystroke: &Keystroke, window: &Window) -> bool {
     if TEST_KEYBOARD_WINDOW.get() == Some(window.window_handle()) {
         return takes_key(keystroke, true);
     }
-    live_views().into_iter().any(|view| {
+    keyboard_view(window).is_some_and(|view| takes_key(keystroke, view.web.window().is_some()))
+}
+
+/// The view with the keyboard in `window`, the one `pump_gtk` hands its keys to: `page_takes_keystroke` asks about the
+/// same view, so the workbench skips exactly the keys that view takes.
+fn keyboard_view(window: &Window) -> Option<Rc<Offscreen>> {
+    live_views().into_iter().find(|view| {
         let state = view.state.borrow();
-        state.keyboard && state.window == Some(window.window_handle()) && takes_key(keystroke, view.web.window().is_some())
+        state.keyboard && state.window == Some(window.window_handle())
     })
 }
 
