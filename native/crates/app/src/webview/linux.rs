@@ -36,7 +36,8 @@ use webkit2gtk::{
 };
 use x11::xlib;
 
-use super::{BRIDGE_SCRIPT, HOST_SITE, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, RESOURCE_AUTHORITY, Resources, Response, Webview, is_subdomain, reason};
+use super::{BRIDGE_SCRIPT, HOST_SITE, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, RESOURCE_AUTHORITY, Resources, Response, Webview, css_color, is_subdomain, reason};
+use crate::theme::Theme;
 
 /// The view of a webview, which `place` shows.
 pub type View = Rc<Offscreen>;
@@ -47,6 +48,9 @@ thread_local! {
     static VIEWS: RefCell<Vec<Weak<Offscreen>>> = const { RefCell::new(Vec::new()) };
     /// Set while a key the page left unhandled goes back through GPUI (`dispatch_page_keystroke`).
     static PAGE_KEY: Cell<bool> = const { Cell::new(false) };
+    /// The style of the views' GTK popups for the workbench's theme (`set_popup_theme`), and the provider that holds it
+    /// once GTK runs.
+    static POPUP_STYLE: RefCell<(String, Option<gtk::CssProvider>)> = const { RefCell::new((String::new(), None)) };
 }
 
 /// GTK lives on the thread that initialized it: GPUI's main thread, which unit tests do not run on.
@@ -65,7 +69,68 @@ fn init_gtk() -> bool {
         return false;
     }
     follow_popups_to_anchors();
+    POPUP_STYLE.with(|style| {
+        let (css, provider) = &mut *style.borrow_mut();
+        let created = gtk::CssProvider::new();
+        if let Some(screen) = gdk::Screen::default() {
+            // Above the GTK theme's own rules (STYLE_PROVIDER_PRIORITY_THEME), whatever their specificity.
+            gtk::StyleContext::add_provider_for_screen(&screen, &created, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+        load_popup_style(&created, css);
+        *provider = Some(created);
+    });
     true
+}
+
+/// The style class of the views' GTK popups (`anchor_popup`), which `popup_css` styles.
+const POPUP_CLASS: &str = "rscode-webview-popup";
+
+/// Styles the views' GTK popups, WebKit's `title` tooltip and its `<select>` list, after `theme`, from the next popup
+/// on. GTK draws them with its own theme, unrelated to the workbench's: Adwaita's tooltip is a black box with white
+/// text in its light variant too (`tooltip.background { background-color: rgba(0, 0, 0, 0.8) }`, `tooltip * { color:
+/// white }`), so on a light theme every webview tooltip was a black box, and the `<select>` list stayed white with
+/// Adwaita's blue on a dark one. Called wherever the theme reaches the webviews (`restyle_webviews`); before GTK
+/// runs, the style waits for `init_gtk`.
+pub fn set_popup_theme(theme: &Theme) {
+    let css = popup_css(theme);
+    POPUP_STYLE.with(|style| {
+        let (current, provider) = &mut *style.borrow_mut();
+        if *current != css {
+            if let Some(provider) = provider {
+                load_popup_style(provider, &css);
+            }
+            *current = css;
+        }
+    });
+}
+
+fn load_popup_style(provider: &gtk::CssProvider, css: &str) {
+    if let Err(error) = provider.load_from_data(css.as_bytes()) {
+        eprintln!("[webview] GTK popup style: {error}");
+    }
+}
+
+/// GTK CSS for the views' popups: the tooltip as the workbench's hover (workbench/hover.rs: `editorHoverWidget`
+/// colors, a 1px border, 8px corners, 12px text, 8px from the sides) and the `<select>` list as upstream's select box
+/// list (selectBox.ts `defaultSelectBoxStyles`: `dropdown.listBackground`, else `dropdown.background`, with
+/// `dropdown.foreground`, the `dropdown.border` and the focused row in `quickInputList.focus*`). Rules apply only to
+/// popups that carry `POPUP_CLASS`; a color the theme lacks leaves GTK's.
+fn popup_css(theme: &Theme) -> String {
+    let declaration = |property: &str, key: &str| theme.color(key).map(|color| format!(" {property}: {};", css_color(color))).unwrap_or_default();
+    let list_background = theme.color("dropdown.listBackground").or_else(|| theme.color("dropdown.background")).map(|color| format!(" background-color: {};", css_color(color))).unwrap_or_default();
+    let class = POPUP_CLASS;
+    // GtkTooltipWindow's box keeps its 6px margins (gtktooltipwindow.ui): the label adds 2px to reach the hover's 8px.
+    // The border is drawn over the background, as GPUI draws the hover's, so a translucent border reads the same.
+    [
+        format!("tooltip.{class}.background {{{}{} border-width: 1px; border-style: solid; border-radius: 8px; background-clip: border-box; box-shadow: none; }}", declaration("background-color", "editorHoverWidget.background"), declaration("border-color", "editorHoverWidget.border")),
+        format!("tooltip.{class} * {{{} background-color: transparent; text-shadow: none; padding: 0; font-size: 12px; }}", declaration("color", "editorHoverWidget.foreground")),
+        format!("tooltip.{class} label {{ padding: 0 2px; }}"),
+        format!("window.{class} {{{list_background}{} border-width: 1px; border-style: solid; }}", declaration("border-color", "dropdown.border")),
+        format!("window.{class} scrolledwindow, window.{class} scrolledwindow * {{ border-style: none; }}"),
+        format!("window.{class} treeview.view {{{list_background}{} }}", declaration("color", "dropdown.foreground")),
+        format!("window.{class} treeview.view:selected, window.{class} treeview.view:selected:focus {{{}{} }}", declaration("background-color", "quickInputList.focusBackground"), declaration("color", "quickInputList.focusForeground")),
+    ]
+    .join("\n")
 }
 
 /// Keeps GTK's popups of the views (WebKit's `title` tooltip, its `<select>` list) transient for the view's anchor.
@@ -107,11 +172,16 @@ fn follow_popups_to_anchors() {
     }
 }
 
-/// Makes `popup`'s GDK window transient for the anchor of the view whose offscreen window `popup` is transient for, and
-/// unless it is a tooltip, hands it the pointer GPUI may hold (`Anchor::release_gpui_pointer`).
+/// Gives `popup`, when a view's offscreen window is its parent, the class of the views' popups (`POPUP_CLASS`), makes
+/// its GDK window transient for the view's anchor, and unless it is a tooltip, hands it the pointer GPUI may hold
+/// (`Anchor::release_gpui_pointer`).
 fn anchor_popup(popup: &gtk::Window) {
-    let (Some(parent), Some(window)) = (popup.transient_for(), popup.window()) else { return };
+    let Some(parent) = popup.transient_for() else { return };
     let Some(view) = live_views().into_iter().find(|view| view.window.upcast_ref::<gtk::Window>() == &parent) else { return };
+    // Styled after the workbench's theme (`set_popup_theme`), on X11 and Wayland alike; GTK reads the class before it
+    // first draws the popup, set when its parent is (the tooltip window, shared by every widget) or when it is realized.
+    popup.style_context().add_class(POPUP_CLASS);
+    let Some(window) = popup.window() else { return };
     if let Some(anchor) = &view.state.borrow().anchor {
         window.set_transient_for(anchor.window.upcast_ref::<gdk::Window>());
         // A tooltip takes no grab; a list or a menu does, right after (`release_gpui_pointer`).
@@ -1223,6 +1293,27 @@ mod tests {
                     assert!((offscreen.0 - from_anchor.0).abs() <= 1. && (offscreen.1 - from_anchor.1).abs() <= 1., "scale {scale}, origin {origin:?}, pointer {pointer:?}: {offscreen:?} != {from_anchor:?}");
                 }
             }
+        }
+    }
+
+    /// The views' GTK popups take the workbench theme's colors: a light theme's tooltip is its light hover, not
+    /// Adwaita's black box, and the `<select>` list is the theme's select box list, on light and dark themes.
+    #[test]
+    fn the_popups_of_the_views_follow_the_workbench_theme() {
+        use super::{css_color, popup_css};
+        use crate::theme::load_theme;
+
+        let themes = [exthost::scan::scan_extension(&std::path::Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults"), true).unwrap()];
+        for (name, hover, list, focus) in [("Light Modern", "#f8f8f8", "#ffffff", "#005fb8"), ("Dark Modern", "#202020", "#1f1f1f", "#04395e")] {
+            let theme = load_theme(&themes, name).unwrap();
+            let css = popup_css(&theme);
+            let rule = |selector: &str| css.lines().find(|line| line.starts_with(&format!("{selector} {{"))).unwrap_or_else(|| panic!("{name}: no rule for {selector} in\n{css}")).to_owned();
+            let foreground = css_color(theme.color("editorHoverWidget.foreground").unwrap());
+            let border = css_color(theme.color("editorHoverWidget.border").unwrap());
+            assert!(rule("tooltip.rscode-webview-popup.background").contains(&format!("background-color: {hover}; border-color: {border};")), "{name}: {css}");
+            assert!(rule("tooltip.rscode-webview-popup *").contains(&format!("color: {foreground};")), "{name}: {css}");
+            assert!(rule("window.rscode-webview-popup treeview.view").contains(&format!("background-color: {list};")), "{name}: {css}");
+            assert!(rule("window.rscode-webview-popup treeview.view:selected, window.rscode-webview-popup treeview.view:selected:focus").contains(&format!("background-color: {focus};")), "{name}: {css}");
         }
     }
 
