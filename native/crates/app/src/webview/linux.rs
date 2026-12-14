@@ -111,10 +111,17 @@ fn load_popup_style(provider: &gtk::CssProvider, css: &str) {
 }
 
 /// GTK CSS for the views' popups: the tooltip as the workbench's hover (workbench/hover.rs: `editorHoverWidget`
-/// colors, a 1px border, 8px corners, 12px text, 8px from the sides) and the `<select>` list as upstream's select box
-/// list (selectBox.ts `defaultSelectBoxStyles`: `dropdown.listBackground`, else `dropdown.background`, with
+/// colors, a 1px border, 12px text, 8px from the sides) and the `<select>` list as upstream's select box list
+/// (selectBox.ts `defaultSelectBoxStyles`: `dropdown.listBackground`, else `dropdown.background`, with
 /// `dropdown.foreground`, the `dropdown.border` and the focused row in `quickInputList.focus*`). Rules apply only to
 /// popups that carry `POPUP_CLASS`; a color the theme lacks leaves GTK's.
+///
+/// Both are square and cast no shadow, unlike the hover's 8px corners and shadow: their windows have no alpha. GTK
+/// gives a popup the screen's RGBA visual only for client-side decorations, which on X11 need the window manager's
+/// `_GTK_FRAME_EXTENTS` (gtkwindow.c `gtk_window_supports_client_shadow`); WSLg's Weston WM does not announce it, and
+/// Xvfb has no window manager, so GtkTooltipWindow is 24-bit. What a rounded corner (or Adwaita's 5px one, or a
+/// shadow) leaves outside the box is cleared to transparent black, which a 24-bit window shows as black: the black
+/// corners of the 8px tooltip.
 fn popup_css(theme: &Theme) -> String {
     let declaration = |property: &str, key: &str| theme.color(key).map(|color| format!(" {property}: {};", css_color(color))).unwrap_or_default();
     let list_background = theme.color("dropdown.listBackground").or_else(|| theme.color("dropdown.background")).map(|color| format!(" background-color: {};", css_color(color))).unwrap_or_default();
@@ -122,11 +129,14 @@ fn popup_css(theme: &Theme) -> String {
     // GtkTooltipWindow's box keeps its 6px margins (gtktooltipwindow.ui): the label adds 2px to reach the hover's 8px.
     // The border is drawn over the background, as GPUI draws the hover's, so a translucent border reads the same.
     [
-        format!("tooltip.{class}.background {{{}{} border-width: 1px; border-style: solid; border-radius: 8px; background-clip: border-box; box-shadow: none; }}", declaration("background-color", "editorHoverWidget.background"), declaration("border-color", "editorHoverWidget.border")),
+        format!("tooltip.{class}.background {{{}{} border-width: 1px; border-style: solid; border-radius: 0; background-clip: border-box; box-shadow: none; }}", declaration("background-color", "editorHoverWidget.background"), declaration("border-color", "editorHoverWidget.border")),
         format!("tooltip.{class} * {{{} background-color: transparent; text-shadow: none; padding: 0; font-size: 12px; }}", declaration("color", "editorHoverWidget.foreground")),
         format!("tooltip.{class} label {{ padding: 0 2px; }}"),
-        format!("window.{class} {{{list_background}{} border-width: 1px; border-style: solid; }}", declaration("border-color", "dropdown.border")),
-        format!("window.{class} scrolledwindow, window.{class} scrolledwindow * {{ border-style: none; }}"),
+        // A window draws no CSS border of its own unless client-side decorated (gtkwindow.c `gtk_window_draw`): the
+        // list's border is its GtkScrolledWindow's frame, which WebPopupMenuProxyGtk gives a shadow, so GTK draws it.
+        format!("window.{class} {{{list_background} border-style: none; border-radius: 0; box-shadow: none; }}"),
+        format!("window.{class} scrolledwindow {{{} border-width: 1px; border-style: solid; border-radius: 0; box-shadow: none; }}", declaration("border-color", "dropdown.border")),
+        format!("window.{class} scrolledwindow * {{ border-style: none; }}"),
         format!("window.{class} treeview.view {{{list_background}{} }}", declaration("color", "dropdown.foreground")),
         format!("window.{class} treeview.view:selected, window.{class} treeview.view:selected:focus {{{}{} }}", declaration("background-color", "quickInputList.focusBackground"), declaration("color", "quickInputList.focusForeground")),
     ]
@@ -1357,6 +1367,25 @@ mod tests {
             assert!(rule("tooltip.rscode-webview-popup *").contains(&format!("color: {foreground};")), "{name}: {css}");
             assert!(rule("window.rscode-webview-popup treeview.view").contains(&format!("background-color: {list};")), "{name}: {css}");
             assert!(rule("window.rscode-webview-popup treeview.view:selected, window.rscode-webview-popup treeview.view:selected:focus").contains(&format!("background-color: {focus};")), "{name}: {css}");
+        }
+    }
+
+    /// The popups' windows have no alpha on X11 without `_GTK_FRAME_EXTENTS` (WSLg's Weston WM, Xvfb), so what a
+    /// rounded corner or a shadow leaves outside the box shows black: both windows are square, with no shadow, and no
+    /// rule rounds anything.
+    #[test]
+    fn the_popups_of_the_views_are_square_without_shadow() {
+        use super::popup_css;
+        use crate::theme::load_theme;
+
+        let themes = [exthost::scan::scan_extension(&std::path::Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults"), true).unwrap()];
+        for name in ["Light Modern", "Dark Modern"] {
+            let css = popup_css(&load_theme(&themes, name).unwrap());
+            let rule = |selector: &str| css.lines().find(|line| line.starts_with(&format!("{selector} {{"))).unwrap_or_else(|| panic!("{name}: no rule for {selector} in\n{css}")).to_owned();
+            for selector in ["tooltip.rscode-webview-popup.background", "window.rscode-webview-popup", "window.rscode-webview-popup scrolledwindow"] {
+                assert!(rule(selector).contains(" border-radius: 0; ") && rule(selector).contains(" box-shadow: none; "), "{name}: {selector} in\n{css}");
+            }
+            assert!(css.lines().all(|line| !line.contains("border-radius") || line.contains("border-radius: 0;")), "{name}: a rounded rule in\n{css}");
         }
     }
 
