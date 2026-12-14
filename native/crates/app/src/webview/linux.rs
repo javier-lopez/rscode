@@ -294,6 +294,7 @@ impl Offscreen {
             if phase != DispatchPhase::Bubble || !over(&boxes, window) {
                 return;
             }
+            blur_on_press(window, cx);
             cx.stop_propagation();
             view.take_keyboard();
             view.state.borrow_mut().pressed = true;
@@ -688,6 +689,19 @@ fn keyval_from_name(name: &str) -> Option<u32> {
     let keyval = unsafe { gdk::ffi::gdk_keyval_from_name(name.as_ptr()) };
     (keyval != 0xff_ffff).then_some(keyval)
 }
+
+/// A press into a view: no GPUI element keeps the focus while the view takes the keyboard, as a mousedown in upstream's
+/// iframe moves the DOM focus into it before anything else runs; webviewElement.ts only records that focus later, from
+/// the host page's `did-focus`. With a GPUI element still focused, the workbench's next render took the keyboard back
+/// (`update_webview_panels`) and the view had it again only once `did-focus` came, which the host page polls every
+/// 250 ms (index.html `trackFocus`): the caret showed late, never when the poll missed the short focus, and keys typed
+/// meanwhile went to the GPUI element.
+fn blur_on_press(window: &mut Window, cx: &mut App) {
+    window.blur(cx);
+}
+
+#[cfg(test)]
+mod press_tests;
 
 /// `rect` without `hole`: up to four rects around it.
 fn subtract(rect: Bounds<Pixels>, hole: Option<Bounds<Pixels>>) -> Vec<Bounds<Pixels>> {
