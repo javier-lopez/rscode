@@ -72,7 +72,7 @@ pub fn pump_gtk(cx: &mut App) {
             return;
         }
         let Some(view) = keyboard_view(window) else { return };
-        if view.send_key(&event.keystroke) {
+        if view.deliver(&event.keystroke) {
             cx.stop_propagation();
         }
     })
@@ -163,6 +163,8 @@ pub struct Offscreen {
     web: webkit2gtk::WebView,
     window: gtk::OffscreenWindow,
     state: RefCell<OffscreenState>,
+    /// The keys typed since the last press until its page reports it (`PressOrder`).
+    order: RefCell<press_order::PressOrder<Keystroke>>,
 }
 
 #[derive(Default)]
@@ -199,7 +201,8 @@ impl Offscreen {
         }
         window.set_app_paintable(true);
         window.add(&web);
-        let view = Rc::new(Offscreen { web, window, state: RefCell::new(OffscreenState { zoom: 1., ..Default::default() }) });
+        let view = Rc::new(Offscreen { web, window, state: RefCell::new(OffscreenState { zoom: 1., ..Default::default() }), order: RefCell::default() });
+        view.follow_press_reports();
         let weak = Rc::downgrade(&view);
         view.window.connect_damage_event(move |window, event| {
             let Some(view) = weak.upgrade() else { return false };
@@ -388,7 +391,9 @@ impl Offscreen {
         self.web.grab_focus();
     }
 
-    fn release_keyboard(&self) {
+    fn release_keyboard(self: &Rc<Self>) {
+        // Keys typed for the page before it gave the keyboard up are still its own.
+        self.release_held_keys();
         if std::mem::replace(&mut self.state.borrow_mut().keyboard, false) {
             self.send_focus(false);
         }
@@ -483,6 +488,62 @@ impl Offscreen {
                 });
             });
         });
+    }
+
+    /// Holds the keys typed after a press until the page reports it (`PressOrder`): a press reaches WebKit through the
+    /// view's `button-press-event`, and the page reports it to the script message handler `PRESS_SCRIPT` posts to.
+    fn follow_press_reports(self: &Rc<Self>) {
+        let view = Rc::downgrade(self);
+        self.web.connect_button_press_event(move |_, event| {
+            // A double or a triple press follows a press of its own: the page sees no other `mousedown` for it.
+            if event.event_type() == gdk::EventType::ButtonPress
+                && let Some(view) = view.upgrade()
+            {
+                view.press_sent();
+            }
+            glib::Propagation::Proceed
+        });
+        let Some(content) = self.web.user_content_manager() else { return };
+        let view = Rc::downgrade(self);
+        content.connect_script_message_received(Some(press_order::PRESS_HANDLER), move |_, _| {
+            if let Some(view) = view.upgrade() {
+                view.release_held_keys();
+            }
+        });
+    }
+
+    /// A press went to WebKit: the keys typed after it wait for the page's report (`PressOrder`).
+    fn press_sent(self: &Rc<Self>) {
+        let press = self.order.borrow_mut().press();
+        let view = Rc::downgrade(self);
+        glib::timeout_add_local_once(press_order::PRESS_REPORT_TIMEOUT, move || {
+            let Some(view) = view.upgrade() else { return };
+            let keys = view.order.borrow_mut().timed_out(press);
+            view.send_keys(keys);
+        });
+    }
+
+    /// Sends the keys held behind a press, in order.
+    fn release_held_keys(self: &Rc<Self>) {
+        let keys = self.order.borrow_mut().release();
+        self.send_keys(keys);
+    }
+
+    /// Takes `keystroke` on `send_key`'s terms and sends it to the page now, or after the pending press's report
+    /// (`PressOrder`); false for a key the view does not take.
+    fn deliver(self: &Rc<Self>, keystroke: &Keystroke) -> bool {
+        if gdk_keyval(keystroke).is_none() || self.web.window().is_none() {
+            return false;
+        }
+        let now = self.order.borrow_mut().key(keystroke.clone());
+        self.send_keys(now);
+        true
+    }
+
+    fn send_keys(self: &Rc<Self>, keystrokes: impl IntoIterator<Item = Keystroke>) {
+        for keystroke in keystrokes {
+            self.send_key(&keystroke);
+        }
     }
 
     /// Presses and releases `keystroke` in the view; false for a key GTK has no key value for, or while the view has no
@@ -750,6 +811,8 @@ impl Native {
             resources.receive(&text);
         });
         content.add_script(&UserScript::new(BRIDGE_SCRIPT, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
+        content.register_script_message_handler_in_world(press_order::PRESS_HANDLER, press_order::PRESS_WORLD);
+        content.add_script(&UserScript::for_world(press_order::PRESS_SCRIPT, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, press_order::PRESS_WORLD, &[], &[]));
 
         let web = webkit2gtk::WebView::builder().web_context(&context).user_content_manager(&content).build();
         // The page background shows until the host page paints, as the transparent iframe does upstream.
@@ -869,9 +932,12 @@ fn load_with_http_rules(view: &webkit2gtk::WebView, content: &UserContentManager
     }
 }
 
+mod press_order;
+
 impl Drop for Native {
     fn drop(&mut self) {
         self.content.unregister_script_message_handler(MESSAGE_HANDLER);
+        self.content.unregister_script_message_handler_in_world(press_order::PRESS_HANDLER, press_order::PRESS_WORLD);
         self.release_keyboard();
         self.proxy.stop();
         self.proxy.close();
