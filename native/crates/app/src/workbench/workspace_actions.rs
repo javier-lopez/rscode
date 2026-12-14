@@ -354,6 +354,8 @@ impl Workbench {
         let mut input = QuickInput::new(0, Kind::QuickPick);
         input.placeholder = Some("Select to open (hold Cmd-key to force new window or Option-key for same window)".into());
         input.match_on_description = true;
+        // windowActions.ts `BaseOpenRecentAction`: `contextKey: inRecentFilesPicker`, whose Ctrl+R moves on.
+        input.context_key = Some("inRecentFilesPicker");
         input.set_items(entries);
         let first_is_current = workspace_picks > 0 && recently_opened::path(&picks[0]) == current;
         if picks.len() > usize::from(first_is_current) {

@@ -104,6 +104,13 @@ impl Workbench {
         self.commands.register("workbench.action.closeEditorsInGroup", |workbench, _, window, cx| workbench.close_editors(workbench.non_sticky_editors(), window, cx));
         // editorCommands.ts: these act on the editor a tab's context menu passes, else the active one.
         self.commands.register("workbench.action.closeActiveEditor", |workbench, args, window, cx| workbench.close_editor_handler(false, args, window, cx));
+        // editorActions.ts `RevertAndCloseEditorAction`: the active editor reverts (an untitled one empties), then
+        // closes with nothing left to save.
+        self.commands.register("workbench.action.revertAndCloseActiveEditor", |workbench, _, window, cx| {
+            let Some(index) = workbench.editors.active_index() else { return Outcome::done() };
+            workbench.revert_editor(index, cx);
+            workbench.close_editors(vec![index], window, cx)
+        });
         self.commands.register("workbench.action.closeActivePinnedEditor", |workbench, args, window, cx| workbench.close_editor_handler(true, args, window, cx));
         self.commands.register("workbench.action.closeOtherEditors", |workbench, args, window, cx| {
             let Some(index) = workbench.context_editor(&args) else { return Outcome::done() };

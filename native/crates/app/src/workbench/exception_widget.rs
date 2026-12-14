@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use super::Workbench;
 use crate::editor::{OpenEditor, Position};
 
+#[cfg(test)]
+mod tests;
+
 pub struct ExceptionWidget {
     pub model_uri: String,
     pub zone_id: u32,
