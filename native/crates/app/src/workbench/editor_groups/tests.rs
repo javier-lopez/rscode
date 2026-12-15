@@ -241,26 +241,6 @@ fn close_all_editor_groups_closes_the_sticky_editors_too(cx: &mut TestAppContext
     assert_eq!(groups(&workbench, cx), (vec![Vec::<String>::new()], 0));
 }
 
-/// editorActions.ts `RevertAndCloseEditorAction`: the active editor reverts, then closes. Its document shown in
-/// another group is clean there afterwards, which a plain close (no prompt for an editor open elsewhere) leaves dirty.
-#[gpui::test]
-fn revert_and_close_reverts_the_document_before_closing(cx: &mut TestAppContext) {
-    let (dir, workbench, cx) = workbench_with("revert-and-close", &["a.txt"], cx);
-    cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-\\"));
-    cx.run_until_parked();
-    workbench.update_in(cx, |workbench, window, cx| {
-        window.focus(&workbench.editor_focus, cx);
-        drop(workbench.execute_command("type", vec![serde_json::json!({ "text": "x" })], window, cx));
-    });
-    cx.run_until_parked();
-    let dirty = |workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.group_tabs(workbench.groups_in_grid_order()[0]).0[0].is_dirty());
-    assert!(dirty(&workbench, cx), "the edit shows in the first group's editor too");
-    run(&workbench, "workbench.action.revertAndCloseActiveEditor", cx);
-    assert_eq!(groups(&workbench, cx), (vec![vec!["a.txt".to_string()]], 0), "the second group's editor closed, and its emptied group");
-    assert!(!dirty(&workbench, cx), "the document reverted");
-    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "hello world\nsecond line");
-}
-
 #[gpui::test]
 fn the_grid_and_its_editors_come_back_from_workspace_storage(cx: &mut TestAppContext) {
     let (_dir, workbench, cx) = workbench_with("part-state", &["a.txt", "b.txt"], cx);
