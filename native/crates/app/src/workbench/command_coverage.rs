@@ -90,10 +90,10 @@ const MISSING: &[&str] = &[
     "testing.openOutputPeek", "testing.reRunFailTests", "testing.toggleInlineTestOutput",
     "testing.toggleTestingPeekHistory",
     // Terminal contributions not ported: pane resize, tabs list and hover focus, detected links picker, search
-    // workspace, select to command, new in new window, copy and clear, suggest explain mode.
+    // workspace, select to command, copy and clear, suggest explain mode.
     "terminalSuggestToggleExplainMode", "workbench.action.terminal.copyAndClearSelection",
     "workbench.action.terminal.focusHover", "workbench.action.terminal.focusTabs",
-    "workbench.action.terminal.newInNewWindow", "workbench.action.terminal.openDetectedLink",
+    "workbench.action.terminal.openDetectedLink",
     "workbench.action.terminal.resizePaneDown", "workbench.action.terminal.resizePaneLeft",
     "workbench.action.terminal.resizePaneRight", "workbench.action.terminal.resizePaneUp",
     "workbench.action.terminal.searchWorkspace", "workbench.action.terminal.selectToNextCommand",
