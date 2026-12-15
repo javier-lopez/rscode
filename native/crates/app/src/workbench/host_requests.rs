@@ -101,7 +101,8 @@ impl Workbench {
         editor.text_decorations.extend(decorations);
         let injections = self.decoration_content_text(self.editors.active().expect("found above"));
         self.editors.active_mut().expect("found above").set_injected_text(InjectionOwner::DecorationContent, injections);
-        cx.notify();
+        // The editor draws its decorations: the parts that show it draw again, not the whole Workbench.
+        self.notify_active_editor_parts(cx);
         Ok(Value::Null)
     }
 
@@ -566,8 +567,7 @@ impl Workbench {
             return Ok(Value::Null);
         }
         editor.set_selections(selections);
-        self.cursor_position_changed(Cursor { moved: true, source: "api", reveal: Reveal::Nothing }, cx);
-        cx.notify();
+        self.editor_cursor_changed(Cursor { moved: true, source: "api", reveal: Reveal::Nothing }, cx);
         Ok(Value::Null)
     }
 
@@ -634,8 +634,9 @@ impl Workbench {
         }
         let editor = self.editors.active().expect("with_host_editor made it active");
         let options = self.host_editor_options(editor);
+        // The editor draws the cursor style and the line numbers, the status bar the indentation.
         if self.host.send_options(editor, options) {
-            cx.notify();
+            self.notify_active_editor_parts(cx);
         }
         Ok(Value::Null)
     }
@@ -647,7 +648,7 @@ impl Workbench {
             return Ok(json!(false));
         }
         if let Some(eol_change) = options["setEndOfLine"].as_u64().and_then(|sequence| editor.push_eol(sequence)) {
-            self.model_content_changed(Some(eol_change), Cursor::model_change(), cx);
+            self.editor_content_changed(Some(eol_change), Cursor::model_change(), cx);
         }
         let editor = self.editors.active_mut().expect("with_host_editor made it active");
         let edits = edits
@@ -667,7 +668,7 @@ impl Workbench {
             editor.push_undo_stop();
         }
         if change.is_some() {
-            self.model_content_changed(change, Cursor { moved: true, source: "MainThreadTextEditor", reveal: Reveal::All }, cx);
+            self.editor_content_changed(change, Cursor { moved: true, source: "MainThreadTextEditor", reveal: Reveal::All }, cx);
         }
         Ok(json!(true))
     }
