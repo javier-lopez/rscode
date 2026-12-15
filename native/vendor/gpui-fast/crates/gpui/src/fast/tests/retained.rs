@@ -2537,6 +2537,36 @@ fn a_cached_view_its_host_writes_and_notifies_is_built_again() {
     assert_eq!(inactive, draw_handing(&mut cx, h.window));
 }
 
+/// A view its host notifies as the host renders is built after it in the
+/// same frame, so the frame shows the notification and asks for no next one.
+/// Asking for one drew the host again, which notified again: the window was
+/// drawn again forever, and a test's flush never returned.
+#[test]
+fn a_view_its_host_notifies_as_it_renders_asks_for_no_next_frame() {
+    let mut cx = TestAppContext::single();
+    let h = handing(&mut cx, false);
+    draw_handing(&mut cx, h.window);
+    h.window
+        .update(&mut cx, |host, _, _| host.notify = true)
+        .unwrap();
+    let builds = h.handed_builds.get();
+    // Drawn and checked inside one update: a frame left dirty here would be
+    // drawn again by the flush that ends it, forever.
+    cx.update_window(h.window.into(), |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        assert!(
+            !window.invalidator.is_dirty(),
+            "the frame asked for another to draw a view it built after its notification"
+        );
+    })
+    .unwrap();
+    assert!(
+        h.handed_builds.get() > builds,
+        "the notified view was built"
+    );
+}
+
 /// A root drawing a [`PaintHost`] as a cached view.
 struct CachedPaintHost {
     host: Entity<PaintHost>,
