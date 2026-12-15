@@ -55,6 +55,9 @@ pub struct ExplorerState {
     pub reveal_after_layout: bool,
     pub find: ExplorerFind,
     pub type_navigation: super::type_navigation::TypeNavigation,
+    /// How many times `explorer_context` asked the editor resolver for the focused item's editors.
+    #[cfg(test)]
+    pub(super) editor_ids_lookups: std::cell::Cell<usize>,
 }
 
 pub struct ExplorerEdit {
@@ -77,7 +80,7 @@ pub struct RootDrop {
 
 impl ExplorerState {
     pub fn new(cx: &mut gpui::App) -> Self {
-        ExplorerState { focus: cx.focus_handle().tab_stop(true), input: InputView::default(), input_focus: cx.focus_handle(), edit: None, drop_target: None, root_drop: None, expand_timer: None, scroll: ScrollHandle::new(), reveal_after_layout: false, find: ExplorerFind::new(cx), type_navigation: Default::default() }
+        ExplorerState { focus: cx.focus_handle().tab_stop(true), input: InputView::default(), input_focus: cx.focus_handle(), edit: None, drop_target: None, root_drop: None, expand_timer: None, scroll: ScrollHandle::new(), reveal_after_layout: false, find: ExplorerFind::new(cx), type_navigation: Default::default(), #[cfg(test)] editor_ids_lookups: Default::default() }
     }
 }
 
@@ -380,6 +383,8 @@ impl Workbench {
         // explorerView.ts `setContextKeys`: the ids of the editors that can open the focused resource.
         // As `file`: Open With of a focused item opens its `file` side (`resource_for_command`), so the ids match its picker.
         if let Some(focused) = &tree.focused {
+            #[cfg(test)]
+            self.explorer.editor_ids_lookups.set(self.explorer.editor_ids_lookups.get() + 1);
             let ids: Vec<String> = self.resource_editors("file", focused, false).into_iter().map(|(id, ..)| id).collect();
             context.insert("explorerResourceAvailableEditorIds".into(), json!(ids.join(",")));
         }
