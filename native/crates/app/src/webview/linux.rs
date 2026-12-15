@@ -292,13 +292,8 @@ impl Offscreen {
                 view.send_pointer(gdk_pointer(Pointer::Leave, event.modifiers), event.position - origin);
             }
         });
-        let (view, boxes) = (self.clone(), hitboxes.clone());
-        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || !over(&boxes, window) {
-                return;
-            }
-            blur_on_press(window, cx);
-            cx.stop_propagation();
+        let view = self.clone();
+        on_press(window, hitboxes.clone(), move |event, _, _| {
             view.take_keyboard();
             view.state.borrow_mut().pressed = true;
             view.send_pointer(gdk_pointer(Pointer::Down { button: event.button }, event.modifiers), event.position - origin);
@@ -752,14 +747,21 @@ fn keyval_from_name(name: &str) -> Option<u32> {
     (keyval != 0xff_ffff).then_some(keyval)
 }
 
-/// A press into a view: no GPUI element keeps the focus while the view takes the keyboard, as a mousedown in upstream's
-/// iframe moves the DOM focus into it before anything else runs; webviewElement.ts only records that focus later, from
-/// the host page's `did-focus`. With a GPUI element still focused, the workbench's next render took the keyboard back
-/// (`update_webview_panels`) and the view had it again only once `did-focus` came, which the host page polls every
-/// 250 ms (index.html `trackFocus`): the caret showed late, never when the poll missed the short focus, and keys typed
-/// meanwhile went to the GPUI element.
-fn blur_on_press(window: &mut Window, cx: &mut App) {
-    window.blur(cx);
+/// Runs `press` for a press over `hitboxes`, the view's, which GPUI then sees no more. No GPUI element keeps the focus
+/// after it, as a mousedown in upstream's iframe moves the DOM focus into it before anything else runs; webviewElement.ts
+/// only records that focus later, from the host page's `did-focus`. With a GPUI element still focused, the workbench's
+/// next render took the keyboard back (`update_webview_panels`) and the view had it again only once `did-focus` came,
+/// which the host page polls every 250 ms (index.html `trackFocus`): the caret showed late, never when the poll missed
+/// the short focus, and keys typed meanwhile went to the GPUI element.
+fn on_press(window: &mut Window, hitboxes: Rc<Vec<Hitbox>>, press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static) {
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+        if phase != DispatchPhase::Bubble || !hitboxes.iter().any(|hitbox| hitbox.is_hovered(window)) {
+            return;
+        }
+        window.blur(cx);
+        cx.stop_propagation();
+        press(event, window, cx);
+    });
 }
 
 #[cfg(test)]
