@@ -812,7 +812,7 @@ impl Native {
         });
         content.add_script(&UserScript::new(BRIDGE_SCRIPT, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
         content.register_script_message_handler_in_world(press_order::PRESS_HANDLER, press_order::PRESS_WORLD);
-        content.add_script(&UserScript::for_world(press_order::PRESS_SCRIPT, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, press_order::PRESS_WORLD, &[], &[]));
+        content.add_script(&UserScript::for_world(press_order::PRESS_SCRIPT, UserContentInjectedFrames::AllFrames, UserScriptInjectionTime::Start, press_order::PRESS_WORLD, &[], &[]));
 
         let web = webkit2gtk::WebView::builder().web_context(&context).user_content_manager(&content).build();
         // The page background shows until the host page paints, as the transparent iframe does upstream.

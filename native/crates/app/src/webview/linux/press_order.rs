@@ -9,15 +9,16 @@ use std::time::Duration;
 pub(super) const PRESS_HANDLER: &str = "rscodePress";
 pub(super) const PRESS_WORLD: &str = "rscode-press";
 
-/// Reports each `mousedown` of the host page and of its content frames (`PressOrder`), from an isolated world of the
-/// host page. A content frame's document is written after its frame loads (index.html `onFrameLoaded`), and
-/// `document.open` drops every listener of its window (Document.cpp `removeAllEventListeners`), so the listener goes
-/// on each frame's window again once its load event reaches the frame's element; a frame of another origin has no
-/// document here and reports nothing (`PRESS_REPORT_TIMEOUT`).
+/// Reports each `mousedown` of a view's page, injected into every frame (the content frame's own frames too: Simple
+/// Browser shows its page in a frame of another origin) in an isolated world of each. A content frame's document is
+/// written after its frame loads (index.html `onFrameLoaded`), and `document.open` drops every listener of its window
+/// (Document.cpp `removeAllEventListeners`) while no script is injected again, so a frame's listener also goes on each
+/// of its frames' windows once that frame's load event reaches its element. One listener function per window
+/// (`rscodePressReport`, seen only in this world, kept across `document.open` as the window is) makes the frame's own
+/// listener and its parent's one listener, so a press reports once.
 pub(super) const PRESS_SCRIPT: &str = r#"(() => {
   const handler = window.webkit.messageHandlers.rscodePress;
-  const report = () => handler.postMessage(0);
-  const watch = target => target.addEventListener('mousedown', report, true);
+  const watch = target => target.addEventListener('mousedown', target.rscodePressReport ??= () => handler.postMessage(0), true);
   watch(window);
   document.addEventListener('load', event => {
     const frame = event.target;
@@ -28,8 +29,7 @@ pub(super) const PRESS_SCRIPT: &str = r#"(() => {
 })();"#;
 
 /// How long the keys typed after a press wait for its page's report (`PRESS_SCRIPT`) at most: a press that gives the
-/// page no `mousedown` (a nested frame of another origin, a page that stops the event before the view's listener)
-/// reports nothing, and its keys go after this wait. Measured on the harness's private display (2026-12-14, 411
+/// page no `mousedown` reports nothing, and its keys go after this wait. Measured on the harness's private display (2026-12-14, 411
 /// presses: `clicktype` alone and with up to four instances at once, and the full harness): every press was reported,
 /// press -> report median 6.5 ms, p99 583 ms, at most 754 ms with four instances starving each other (the report
 /// waits for `pump_gtk`, which waits for GPUI's frame). Twice that, so no reported press is cut short.
