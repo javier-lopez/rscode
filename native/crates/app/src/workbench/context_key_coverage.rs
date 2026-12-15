@@ -27,7 +27,7 @@ const UNSET: &[&str] = &[
     // `focusedCustomEditorIsEditable` belongs to custom editors, but only chat editing's bindings read it.
     "agentSessionChildCanArchive", "agentSessionHasMultipleSelected", "agentSessionIsArchived", "agentSessionIsChild",
     "agentSessionsViewerFocused", "agentsVoiceConnected", "agentsVoiceConnecting", "agentsVoiceEntitled",
-    "agentsVoiceInitiatedHere", "agentsVoiceWidgetFocused", "aiSettingResultsAvailable", "chatAgentKind",
+    "agentsVoiceInitiatedHere", "aiSettingResultsAvailable", "chatAgentKind",
     "chatAttachmentResource", "chatCursorAtTop", "chatEditingSentRequest", "chatEdits.cursorInChangeRange",
     "chatEdits.hasEditorModifications", "chatEdits.isCurrentlyBeingModified", "chatEdits.isRequestInProgress",
     "chatFindInputFocused", "chatFindSupported", "chatFindWidgetFocused", "chatFindWidgetVisible",
@@ -36,6 +36,7 @@ const UNSET: &[&str] = &[
     "chatInputHasSendableContent", "chatInputHasText", "chatInputInlineAttachmentActive", "chatIsEnabled",
     "chatIsReadonly", "chatLocation", "chatQuestionCarouselHasTerminal", "chatRemoteJobCreating",
     "chatSessionCurrentlyEditing", "chatSessionCurrentlyEditingInput", "chatSessionHasActiveRequest",
+    "chatSessionHasSuggestedRequest",
     "chatSessionOptionsValid", "chatSessionRequestInProgress", "chatSessionSupportsRename", "chatSessionType",
     "chatSetupDisabledInWorkspace", "chatSetupHidden", "chatSpeechToTextConfigured", "chatSpeechToTextRecording",
     "chatTranscriptProgressActive", "chatViewNewChatsOpenInEditor", "config.notebook.experimental.cellChat",
@@ -55,6 +56,8 @@ const UNSET: &[&str] = &[
     // Next edit suggestions (inline edits and their preview editor), not ported.
     "inInlineEditsPreviewEditor", "inlineEditIsVisible", "inlineSuggestionAlternativeActionVisible",
     "tabShouldAcceptInlineEdit", "tabShouldJumpToInlineEdit",
+    // The appearance customization widget's hex color input (VS Code 1.151's Escape binding), not ported.
+    "appearanceCustomizationHexInputFocus",
     // The integrated browser editor (`workbench.contrib.browserView`), not ported.
     "browserCanGoBack", "browserCanGoForward", "browserElementSelectionMode", "browserFindWidgetFocused",
     "browserFindWidgetVisible", "browserFocused", "browserHasError", "browserHasUrl", "browserStorageScope",
