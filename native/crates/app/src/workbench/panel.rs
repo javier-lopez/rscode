@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Div, DragMoveEvent, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Render, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled, TextRun, Window, div,
-    prelude::FluentBuilder, px, svg,
+    prelude::FluentBuilder, px,
 };
 use serde_json::json;
 
@@ -117,8 +117,8 @@ type TabLayoutKey = (Pixels, Vec<&'static str>, Option<&'static str>, bool);
 pub(super) struct DraggedComposite {
     pub id: &'static str,
     pub label: SharedString,
-    /// The SVG of an activity item's icon.
-    pub icon: Option<SharedString>,
+    /// The icon of an activity item, drawn as its mask (`IconSvg::mask`).
+    pub icon: Option<super::view_containers::IconSvg>,
     pub foreground: Rgba,
     pub background: Rgba,
 }
@@ -126,7 +126,7 @@ pub(super) struct DraggedComposite {
 impl Render for DraggedComposite {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         if let Some(icon) = &self.icon {
-            return div().debug_selector(|| "dragged-composite-icon".into()).size(px(36.)).flex().items_center().justify_center().opacity(0.8).child(svg().external_path(icon.clone()).size(px(24.)).text_color(self.foreground));
+            return div().debug_selector(|| "dragged-composite-icon".into()).size(px(36.)).flex().items_center().justify_center().opacity(0.8).child(icon.mask().size(px(24.)).text_color(self.foreground));
         }
         div().h(px(TITLE_HEIGHT)).px(px(16.)).flex().items_center().text_size(px(13.)).text_color(self.foreground).bg(self.background).opacity(0.8).child(self.label.clone())
     }
@@ -140,6 +140,7 @@ impl Workbench {
             Outcome::done()
         });
         self.panel.views.push(view);
+        *self.movable_views_cache.borrow_mut() = None;
     }
 
     /// panelActions.ts and auxiliaryBarActions.ts.
@@ -207,7 +208,7 @@ impl Workbench {
     /// containers keep an entry (`saveViewCustomizations` skips the default location).
     pub(super) fn move_view_container(&mut self, id: &'static str, part: Part, window: &mut Window, cx: &mut Context<Self>) {
         let at_default = part == self.default_container_location(id) && !is_generated_container(id);
-        let mut customizations = self.view_customizations();
+        let mut customizations = Rc::unwrap_or_clone(self.view_customizations());
         let locations = customizations["viewContainerLocations"].as_object_mut().expect("normalized");
         match at_default {
             true => drop(locations.remove(id)),
@@ -288,7 +289,7 @@ impl Workbench {
         if !self.panel_view_visible(id) {
             return;
         }
-        let container = match self.moved_panel_view(id).and_then(|view| self.movable_views().into_iter().find(|movable| movable.id == view)) {
+        let container = match self.moved_panel_view(id).and_then(|view| self.movable_view(view)) {
             Some(view) => self.view_container(&view),
             None => id,
         };
@@ -322,7 +323,7 @@ impl Workbench {
         }
         let active = self.is_part_visible(source).then(|| self.active_container_in(source)).flatten();
         let destination_was_empty = self.part_containers(destination).is_empty();
-        let mut customizations = self.view_customizations();
+        let mut customizations = Rc::unwrap_or_clone(self.view_customizations());
         let locations = customizations["viewContainerLocations"].as_object_mut().expect("normalized");
         for tab in moving {
             // Only moved containers keep an entry (`saveViewCustomizations` skips the default location).

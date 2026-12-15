@@ -1,7 +1,7 @@
 //! workbench/contrib/mediaPreview: the built-in image, video and audio previews, which open image and media files
 //! in place of the text editor. Each draws its page in a webview panel without an extension.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, Window};
@@ -109,8 +109,11 @@ impl Workbench {
         });
     }
 
-    /// mediaPreview.contribution.ts `createEditorInput`: one preview per file and editor, opened in the active group.
+    /// mediaPreview.contribution.ts `createEditorInput`: one preview per file and editor in the target group.
     pub(super) fn open_media_preview(&mut self, kind: MediaKind, view_type: &str, resource: &Value, options: &Value, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        if !self.enter_requested_modal_group(&options["position"], window, cx) {
+            self.activate_column(&options["position"], None);
+        }
         // mediaPreview.contribution.ts registers without `singlePerResource`: a preview in another group stays, the
         // active group gets its own.
         let in_active_group = |panel: &WebviewPanel| self.editors.editors.iter().any(|editor| panel.shows(editor));
@@ -119,7 +122,7 @@ impl Workbench {
             Some(panel) => panel.handle.clone(),
             None => {
                 let handle = format!("media-preview-{}", self.webview_panels.panels.len() + self.editors.editors.len() + nanos() as usize);
-                let placeholder = PathBuf::from(format!("webview-panel/webview-{view_type}-{handle}"));
+                let placeholder = super::webview_panels::webview_panel_path(Some(view_type), &handle);
                 let document = TextDocument::from_text(WEBVIEW_PANEL_SCHEME, &placeholder, "", "utf8".into(), None, &self.languages, &self.settings.lock().unwrap());
                 let media_resource = exthost::main_thread_files::resource(resource);
                 let title = media_resource.basename().to_owned();
@@ -127,7 +130,7 @@ impl Workbench {
                 let roots = json!({ "enableScripts": true, "localResourceRoots": [{ "scheme": root.scheme, "authority": root.authority, "path": root.path }] });
                 // mediaPlayerEditorInput.ts keeps the webview while hidden, so playback goes on.
                 let retain = kind != MediaKind::Image;
-                let custom = Some(CustomEditor { resource: resource.clone(), resolved: true, backup_id: None, navigation: super::custom_editors::Navigation::None, diff: None });
+                let custom = Some(CustomEditor { resource: resource.clone(), resolved: true, backup_id: None, navigation: super::custom_editors::Navigation::None, outline: None, diff: None });
                 let mut panel = WebviewPanel::new(handle.clone(), WEBVIEW_PANEL_SCHEME.into(), placeholder, view_type, title, &Value::Null, roots, retain, custom);
                 let media = MediaPreview { kind, resource: media_resource.clone(), file_size: None, git_lfs: false, scale: Value::Null, dimensions: None, view_state: Value::Null, expanded: false };
                 panel.media = Some(media);
