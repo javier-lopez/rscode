@@ -4,7 +4,6 @@
 //! `comments/commentThread/context` items; each comment is drawn by comment_node.rs. The reply and edit forms are
 //! code editors on a `comment` model; every thread's reply and every comment's edit has its own.
 
-use std::collections::HashMap;
 
 use gpui::{AnyElement, Context, MouseButton, PathBuilder, Rgba, Window, canvas, div, point, prelude::*, px};
 use serde_json::{Value, json};
@@ -147,7 +146,7 @@ impl Workbench {
     /// `rangeActiveBackground`. Inline threads fill a line broken by the range to the editor's edge; floating ones end
     /// with the code, and a floating thread's empty range highlights its line's text (commentThreadFloatingWidget.ts).
     pub(super) fn comment_range_highlights(&self, editor: &OpenEditor, index: usize, char_width: f32, window: &Window) -> Vec<gpui::Div> {
-        if self.comments.commenting_disabled {
+        if self.comments.commenting_disabled || !self.comments.controllers.iter().any(|controller| controller.threads.iter().any(|thread| thread.zone_shown() && thread.range.is_some())) {
             return Vec::new();
         }
         let floating = self.floating_comment_threads();
@@ -366,7 +365,7 @@ impl Workbench {
 
     /// The context the thread's menus see: `commentController`, `commentThread`, `commentThreadIsEmpty` and, in the
     /// reply form, `commentIsEmpty`.
-    pub(super) fn comment_thread_context(&self, controller: u64, thread: &Thread, window: &Window) -> HashMap<String, Value> {
+    pub(super) fn comment_thread_context(&self, controller: u64, thread: &Thread, window: &Window) -> crate::contextkey::KeyContext {
         let mut context = self.key_context(window);
         let reply = self.comment_form(controller, thread.handle, None);
         context.insert("commentIsEmpty".into(), json!(reply.is_none_or(|form| self.form_text(form).is_empty())));
@@ -769,7 +768,7 @@ impl Workbench {
 
     /// button.ts `ButtonWithDropdown` in the secondary colors: the submenu's first action as a small text button, a
     /// separator, and a chevron that opens all its actions below it.
-    fn comment_button_with_dropdown(&self, actions: Vec<MenuAction>, context: &HashMap<String, Value>, argument: Value, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn comment_button_with_dropdown(&self, actions: Vec<MenuAction>, context: &crate::contextkey::KeyContext, argument: Value, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(MenuAction::Command { id, title, enabled, .. }) = actions.first().cloned() else { return None };
         let args = vec![argument.clone()];
         let primary = self
@@ -840,7 +839,7 @@ impl Workbench {
 
     /// `createCommentWidgetEditorActions`: the `comments/comment/editorActions` buttons, all secondary, floated right
     /// after the form's own actions so they sit left of them, the first rightmost; `comment` is the edited comment.
-    pub(super) fn comment_editor_actions(&self, context: &HashMap<String, Value>, controller: u64, thread: u64, comment: Option<u64>, cx: &mut Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
+    pub(super) fn comment_editor_actions(&self, context: &crate::contextkey::KeyContext, controller: u64, thread: u64, comment: Option<u64>, cx: &mut Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
         let mut buttons = Vec::new();
         // A reply's editor actions wait while an action of its form runs.
         let busy = comment.is_none() && self.comment_form(controller, thread, None).is_some_and(|form| form.busy.is_some());
