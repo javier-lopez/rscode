@@ -558,8 +558,16 @@ pub fn pattern_words(pattern: &onig::Regex, line: &str) -> Vec<Range<usize>> {
     words
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times `word_occurrences` scanned a document on this thread.
+    pub(crate) static OCCURRENCE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whole-word, case-sensitive occurrences of `word` in char ranges, as `TextualDocumentHighlightProvider` finds them.
 pub fn word_occurrences(lines: &[String], word: &str) -> Vec<(usize, Range<usize>)> {
+    #[cfg(test)]
+    OCCURRENCE_SCANS.with(|scans| scans.set(scans.get() + 1));
     let word: Vec<char> = word.chars().collect();
     let mut found = Vec::new();
     for (line_index, line) in lines.iter().enumerate() {
@@ -2249,6 +2257,38 @@ mod tests {
         editor.selections[0].head = Position::new(1, 5);
         editor.refresh_highlights();
         assert!(editor.highlights.is_empty());
+    }
+
+    /// wordHighlighter.ts asks the providers again only for another word or another model version: a selection change
+    /// inside the same word, or one that keeps the cursor where an edit left it, does not scan the document again.
+    #[test]
+    fn the_word_highlights_scan_the_document_once_per_word_and_version() {
+        let languages = Languages::new(&[]);
+        let settings = crate::default_settings();
+        let text = "port notes\nport Port\n".repeat(200);
+        let document = TextDocument::from_text("file", Path::new("/w/a.txt"), &text, "utf8".into(), None, &languages, &settings.lock().unwrap());
+        let mut group = EditorGroup::default();
+        group.open(document, false);
+        let editor = group.active_mut().unwrap();
+        let scans = || OCCURRENCE_SCANS.with(std::cell::Cell::get);
+        editor.move_to(Position::new(0, 1), false);
+        let (before, highlights) = (scans(), editor.highlights.clone());
+        assert_eq!(highlights.len(), 400);
+        for column in [2, 3, 4, 0] {
+            editor.move_to(Position::new(0, column), false);
+            assert_eq!(editor.highlights, highlights, "column {column}");
+        }
+        editor.move_to(Position::new(1, 2), false);
+        assert_eq!(editor.highlights, highlights, "the same word on another line");
+        assert_eq!(scans(), before, "one word, one version: no scan after the first");
+        editor.move_to(Position::new(1, 7), false);
+        assert_eq!(editor.highlights.len(), 200, "Port is another word");
+        assert_eq!(scans(), before + 1);
+        editor.move_to(Position::new(0, 0), false);
+        editor.type_text("x");
+        editor.move_to(Position::new(0, 2), false);
+        assert_eq!(editor.highlights.len(), 1, "the edit made xport, another version");
+        assert_eq!(scans(), before + 3, "each version and word scans once");
     }
 
     /// textualHighlightProvider.ts `getWordAtPosition`: the language's `wordPattern`, here one with `$` as a word char.
