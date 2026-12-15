@@ -1242,7 +1242,7 @@ impl Render for Shell {
 /// it is configured, on every frame. That is not a change to the field: a
 /// view that read it is not built again, even inside a notified view. A
 /// field that notifies while it is asked has changed, and the view that read
-/// it is built again.
+/// it is built again, by the frame that the notification asks for.
 #[test]
 fn asking_the_focused_text_field_is_not_a_change_unless_it_notifies() {
     let mut cx = TestAppContext::single();
@@ -1303,14 +1303,21 @@ fn asking_the_focused_text_field_is_not_a_change_unless_it_notifies() {
     );
 
     field.read_with(&cx, |field, _| field.notify_when_asked.set(true));
-    draw(&mut cx);
     let asked = (form_builds.get(), field_builds.get());
-    let notified = draw(&mut cx);
+    // The field is asked, and notifies, after it was built in this frame: the
+    // frame asks for the next one (`Window::draw`), which the flush that ends
+    // this update draws.
+    draw(&mut cx);
     assert_eq!(
         (form_builds.get(), field_builds.get()),
         (asked.0 + 1, asked.1 + 1),
         "a field that notified while asked is built again, with the form that read it"
     );
+    let notified = cx
+        .update_window(window.into(), |_, window, _| {
+            window.describe_rendered_frame()
+        })
+        .unwrap();
     cx.update_window(window.into(), |_, window, _| window.forget_retained_state())
         .unwrap();
     assert_eq!(notified, draw(&mut cx));
