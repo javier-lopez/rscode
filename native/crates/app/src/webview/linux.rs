@@ -528,7 +528,7 @@ impl Offscreen {
     /// Takes `keystroke` on `send_key`'s terms and sends it to the page now, or after the pending press's report
     /// (`PressOrder`); false for a key the view does not take.
     fn deliver(self: &Rc<Self>, keystroke: &Keystroke) -> bool {
-        if gdk_keyval(keystroke).is_none() || self.web.window().is_none() {
+        if !takes_key(keystroke, self.web.window().is_some()) {
             return false;
         }
         let now = self.order.borrow_mut().key(keystroke.clone());
