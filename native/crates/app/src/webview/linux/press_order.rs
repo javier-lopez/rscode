@@ -41,18 +41,20 @@ pub(super) const PRESS_REPORT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// which reaches WebKit here only when `pump_gtk` runs; a key goes out at once whenever no key is pending
 /// (`handleKeyboardEvent`). So a key typed right after a press reached the page before the press: the textarea the
 /// press focuses never saw it. Chromium, upstream, keeps input in one ordered stream. Here the keys typed after a
-/// press wait until the page reports the press's `mousedown`, or `PRESS_REPORT_TIMEOUT` passed; keys with no press
-/// pending go at once.
+/// press wait until the page has reported every press sent so far (a double click is two presses, two reports), or
+/// the newest press went unreported for `PRESS_REPORT_TIMEOUT`; keys with no press pending go at once. A report
+/// names no press, so one that comes after its press timed out counts for the next press.
 pub(super) struct PressOrder<T> {
-    /// The press whose report the held keys wait for, by number.
-    pending: Option<u64>,
+    /// The presses sent whose report has not come yet.
+    unreported: u64,
+    /// The presses sent so far: the newest press's number.
     presses: u64,
     held: VecDeque<T>,
 }
 
 impl<T> Default for PressOrder<T> {
     fn default() -> Self {
-        PressOrder { pending: None, presses: 0, held: VecDeque::new() }
+        PressOrder { unreported: 0, presses: 0, held: VecDeque::new() }
     }
 }
 
@@ -60,31 +62,38 @@ impl<T> PressOrder<T> {
     /// A press went to WebKit: the keys after it wait. Its number, for `timed_out`.
     pub(super) fn press(&mut self) -> u64 {
         self.presses += 1;
-        self.pending = Some(self.presses);
+        self.unreported += 1;
         self.presses
     }
 
     /// `key`, back when it goes to the page now; held behind a press not yet reported.
     pub(super) fn key(&mut self, key: T) -> Option<T> {
-        if self.pending.is_none() {
+        if self.unreported == 0 {
             return Some(key);
         }
         self.held.push_back(key);
         None
     }
 
-    /// The page reported a press (or the view gives the keyboard up): every held key goes, in order.
+    /// The page reported a press: the held keys go, in order, once no press sent before them is still unreported.
+    pub(super) fn reported(&mut self) -> Vec<T> {
+        self.unreported = self.unreported.saturating_sub(1);
+        if self.unreported > 0 {
+            return Vec::new();
+        }
+        self.release()
+    }
+
+    /// The view gives the keyboard up, or the newest press timed out: every held key goes, in order.
     pub(super) fn release(&mut self) -> Vec<T> {
-        self.pending = None;
+        self.unreported = 0;
         self.held.drain(..).collect()
     }
 
-    /// Press `press` went unreported for `PRESS_REPORT_TIMEOUT`: its held keys go, unless a later press holds them.
+    /// Press `press` went unreported for `PRESS_REPORT_TIMEOUT`: the held keys go if it is the newest press, as every
+    /// press before it is older still; a later press keeps holding them.
     pub(super) fn timed_out(&mut self, press: u64) -> Vec<T> {
-        match self.pending == Some(press) {
-            true => self.release(),
-            false => Vec::new(),
-        }
+        if press == self.presses { self.release() } else { Vec::new() }
     }
 }
 
@@ -102,7 +111,7 @@ mod tests {
         assert_eq!(order.key('a'), Some('a'), "no press pending: the key goes now");
         let first = order.press();
         assert_eq!((order.key('q'), order.key('z')), (None, None), "behind the press");
-        assert_eq!(order.release(), ['q', 'z'], "the report releases them in order");
+        assert_eq!(order.reported(), ['q', 'z'], "the report releases them in order");
         assert_eq!(order.key('j'), Some('j'), "reported: keys go now again");
 
         let second = order.press();
@@ -110,6 +119,21 @@ mod tests {
         assert_eq!(order.timed_out(first), Vec::<char>::new(), "the earlier press's timeout holds the later one's keys");
         assert_eq!(order.timed_out(second), ['x'], "an unreported press lets its keys go");
         assert_eq!(order.key('y'), Some('y'));
-        assert_eq!(order.release(), Vec::<char>::new());
+        assert_eq!(order.reported(), Vec::<char>::new());
+    }
+
+    /// A double click is two presses: the key typed after it waits for the report of the second, as the page sees the
+    /// first press's `mousedown` before the second's, and the key would otherwise overtake the second press.
+    #[test]
+    fn keys_after_a_double_click_wait_for_both_reports() {
+        let mut order = PressOrder::default();
+        order.press();
+        let second = order.press();
+        assert_eq!(order.key('k'), None);
+        assert_eq!(order.reported(), Vec::<char>::new(), "the first press's report: the second is still on its way");
+        assert_eq!(order.key('l'), None);
+        assert_eq!(order.reported(), ['k', 'l'], "both reported");
+        assert_eq!(order.timed_out(second), Vec::<char>::new(), "reported presses time out with nothing held");
+        assert_eq!(order.key('m'), Some('m'));
     }
 }

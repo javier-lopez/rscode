@@ -507,7 +507,8 @@ impl Offscreen {
         let view = Rc::downgrade(self);
         content.connect_script_message_received(Some(press_order::PRESS_HANDLER), move |_, _| {
             if let Some(view) = view.upgrade() {
-                view.release_held_keys();
+                let keys = view.order.borrow_mut().reported();
+                view.send_keys(keys);
             }
         });
     }
