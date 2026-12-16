@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use config::registry::Registry;
 use config::service::Settings;
-use gpui::TestAppContext;
+use exthost::session::ForwardedRequest;
+use gpui::{EntityInputHandler, TestAppContext};
 use serde_json::json;
 
 use crate::commands::Outcome;
@@ -11,6 +12,7 @@ use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::theme::load_theme;
 use crate::workbench::Workbench;
+use crate::workbench::goto_symbol::tests::open;
 
 // textMateTokenizationFeature.contribution.ts `_workbench.colorizeTextMateTokens`, as vscode-colorize-perf-tests calls it.
 #[gpui::test]
@@ -106,4 +108,29 @@ fn cursor_line_start_and_end_go_to_the_line_edges(cx: &mut TestAppContext) {
     assert_eq!(run(&workbench, cx, "cursorLineStart"), ((0, 0), (0, 0)), "column 0 again: no toggle to the word");
     assert_eq!(run(&workbench, cx, "cursorLineEndSelect"), ((0, 0), (0, 13)));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// rscode#370, coreCommands.ts `registerOverwritableCommand`: with an extension's `type` on top, as VSCodeVim's, typed
+/// text goes to the extension alone, and its `default:type` runs the editor's own typing, not the extension's again.
+#[gpui::test]
+fn an_extension_that_overrides_type_types_through_default_type(cx: &mut TestAppContext) {
+    let (workbench, cx, host, _) = open(cx, "default-type", "");
+    let request = |method: &str, args: serde_json::Value, cx: &mut gpui::VisualTestContext| {
+        let request = ForwardedRequest { req: 1, proxy: "MainThreadCommands", method: method.into(), args: args.as_array().unwrap().clone() };
+        let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(request, window, cx));
+        cx.run_until_parked();
+        outcome
+    };
+    let lines = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().lines.clone());
+    let forwarded = || host.try_iter().filter(|message| message.method == "$executeContributedCommand").map(|message| message.args).collect::<Vec<_>>();
+
+    drop(request("$registerCommand", json!(["type"]), cx));
+    workbench.update_in(cx, |workbench, window, cx| workbench.replace_text_in_range(None, "h", window, cx));
+    cx.run_until_parked();
+    assert_eq!(forwarded(), [vec![json!("type"), json!({ "text": "h" })]]);
+    assert_eq!(lines(cx), [""], "the extension decides what the key does");
+
+    drop(request("$executeCommand", json!(["default:type", [{ "text": "h" }], false]), cx));
+    assert_eq!(lines(cx), ["h"]);
+    assert!(forwarded().is_empty(), "the extension's `type` does not run again");
 }
