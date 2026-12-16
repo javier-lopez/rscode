@@ -91,7 +91,7 @@ impl Workbench {
         let editor = self.editors.active_mut().expect("checked above");
         editor.set_selections(vec![Selection { anchor: start, head: start }]);
         editor.reveal_range(start, end, VerticalReveal::CenterIfOutsideViewport, viewport);
-        self.cursor_position_changed(Cursor { moved: true, source: "api", reveal: Reveal::Nothing }, cx);
+        self.editor_cursor_changed(Cursor { moved: true, source: "api", reveal: Reveal::Nothing }, cx);
         self.editor_scrolled(cx);
         if let Some(word) = word {
             self.aria_alert(&format!("{line_content}, {} of {count} for '{word}'", target + 1));
