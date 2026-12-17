@@ -615,7 +615,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
     let (display_id, window_bounds) = ui.and_then(|ui| windows_state::window_bounds(ui, cx)).map_or((None, default_bounds), |(display, bounds)| (Some(display), bounds));
     // window.ts `WindowMinimumSize`.
     let window_min_size = Some(size(px(400.), px(270.)));
-    let options = WindowOptions { window_bounds: Some(window_bounds), display_id, titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size, app_id: crate::product::linux_desktop_name(), icon: crate::app_icon::window_icon(), focus: !minimized, window_decorations, ..Default::default() };
+    let options = WindowOptions { window_bounds: Some(window_bounds), display_id, titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size, app_id: crate::app_icon::window_app_id(), icon: crate::app_icon::window_icon(), focus: !minimized, window_decorations, ..Default::default() };
     perf::mark("code/willOpenNewWindow");
     perf::mark("code/willCreateCodeWindow");
     let window = {
@@ -799,7 +799,7 @@ fn a_panic_is_written_to_the_main_log() {
     std::panic::set_hook(previous);
     let text = std::fs::read_to_string(&main_log).unwrap();
     std::fs::remove_dir_all(main_log.parent().unwrap()).unwrap();
-    assert!(text.contains("[error] thread 'panicking' panicked at crates/app/src/main.rs:"), "{text}");
+    assert!(text.contains(concat!("[error] thread 'panicking' panicked at ", file!(), ":")), "{text}");
     assert!(text.contains("index out of bounds"), "{text}");
 }
 
