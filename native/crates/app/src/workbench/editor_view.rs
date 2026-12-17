@@ -356,6 +356,7 @@ impl Workbench {
         let title = div().id("single-tab-title").debug_selector(|| "single-tab-title".into()).h(px(SINGLE_TAB_TITLE_HEIGHT)).flex_none().flex().bg(self.color("editorGroupHeader.noTabsBackground"));
         let Some(index) = self.editors.active_index() else { return title };
         let tab = &self.editors.editors[index];
+        let model_id = tab.model_id;
         let foreground = match active_group {
             true => self.foreground_or("tab.activeForeground"),
             false => self.foreground_or("tab.unfocusedActiveForeground"),
@@ -395,8 +396,12 @@ impl Workbench {
                     workbench.execute_command("workbench.action.keepEditor", Vec::new(), window, cx);
                 }
             }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_tab_context_menu(index, super::editor_menus::point_anchor(event.position), window, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                let Some(index) = workbench.tab_index(model_id) else { return };
+                workbench.show_tab_context_menu(index, super::editor_menus::point_anchor(event.position), window, cx);
+            }))
             .on_mouse_up(MouseButton::Middle, cx.listener(move |workbench, _: &gpui::MouseUpEvent, window, cx| {
+                let Some(index) = workbench.tab_index(model_id) else { return };
                 if !workbench.prevents_mouse_close(&workbench.editors.editors[index]) {
                     drop(workbench.close_editors(vec![index], window, cx));
                 }
@@ -658,9 +663,15 @@ impl Workbench {
         model.is_dirty() && !self.editor_is_saving(model)
     }
 
+    /// The tab's index when the event arrives: a tab drawn in an earlier frame may be closed or moved by then (rscode#905).
+    fn tab_index(&self, model_id: u32) -> Option<usize> {
+        self.editors.editors.iter().position(|editor| editor.model_id == model_id)
+    }
+
     /// A Fit tab keeps its intrinsic label and action padding until it reaches its maximum width.
     fn tab(&self, index: usize, active: bool, row: TabRow, sizing: tab_scroll::TabWidth, window: &Window, cx: &mut Context<Self>) -> Div {
         let editor = &self.editors.editors[index];
+        let model_id = editor.model_id;
         let upper = matches!(row, TabRow::Upper { .. });
         let wrapped = matches!(row, TabRow::Upper { wrapped: true, .. } | TabRow::Main { wrapped: true, .. });
         // tabs.css: a pill's 24px content sits in the tab's transparent border-block, 4px above it, 6px in the pinned
@@ -843,6 +854,7 @@ impl Workbench {
             // multiEditorTabsControl.ts `registerTabListeners`: the tab's editor opens on MOUSE_DOWN, not on the
             // click; a drag that starts from that press moves the tab that is active by then.
             .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, _: &MouseDownEvent, _, cx| {
+                let Some(index) = workbench.tab_index(model_id) else { return };
                 workbench.editors.activate(index);
                 workbench.editors_changed(cx);
             }))
@@ -852,6 +864,7 @@ impl Workbench {
                     return workbench.focus_group(workbench.editors.id, window, cx);
                 }
                 // The press opened the editor already; a double click pins it (`DBLCLICK`).
+                let Some(index) = workbench.tab_index(model_id) else { return };
                 if event.click_count() == 2 {
                     workbench.editors.pin(index);
                     workbench.editors_changed(cx);
@@ -859,10 +872,12 @@ impl Workbench {
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
+                let Some(index) = workbench.tab_index(model_id) else { return };
                 workbench.show_tab_context_menu(index, super::editor_menus::point_anchor(event.position), window, cx);
             }))
             // multiEditorTabsControl.ts: a middle click closes the tab unless `preventPinnedEditorClose` keeps it.
             .on_mouse_up(MouseButton::Middle, cx.listener(move |workbench, _: &gpui::MouseUpEvent, window, cx| {
+                let Some(index) = workbench.tab_index(model_id) else { return };
                 if !workbench.prevents_mouse_close(&workbench.editors.editors[index]) {
                     drop(workbench.close_editors(vec![index], window, cx));
                 }
@@ -1490,6 +1505,7 @@ impl Workbench {
             .when(!inactive, |area| area.track_focus(&self.editor_focus))
             .on_key_down(cx.listener(Self::editor_key_down))
             .on_key_up(cx.listener(Self::inspect_tokens_key_up))
+            .on_pinch(self.editor_pinch(model_id, cx))
             .when(!in_multi_diff, |area| {
                 area.on_scroll(cx.listener(move |workbench, event: &ScrollEvent, window, cx| match drawn {
                     Some(id) => workbench.with_code_editor(id, |workbench| workbench.editor_wheel(event, window, cx)),
@@ -1862,6 +1878,25 @@ impl Workbench {
         resized || moved || widened || minimap_changed || rewrapped
     }
 
+    /// mouseHandler.ts receives a pinch as Ctrl+wheel. Read the setting for the code editor under the gesture,
+    /// even when the keyboard focus is on another group or the other side of a diff.
+    pub(super) fn editor_pinch(&self, model_id: u32, cx: &Context<Self>) -> impl Fn(&gpui::PinchEvent, &mut Window, &mut gpui::App) + 'static {
+        let group = self.editors.id;
+        cx.listener(move |workbench, event: &gpui::PinchEvent, window, cx| {
+            if event.modifiers.shift || event.modifiers.alt || matches!(event.phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled) {
+                return;
+            }
+            let editor = workbench.editors.group_active(group).map(|(editor, _)| editor).filter(|editor| editor.model_id == model_id)
+                .or_else(|| workbench.editors.editor_by_id(model_id));
+            if editor.is_some_and(|editor| workbench.editor_option(editor, &MOUSE_WHEEL_ZOOM)) {
+                cx.stop_propagation();
+                if workbench.editor_zoom.pinch(event.delta, window.scale_factor()) {
+                    cx.notify();
+                }
+            }
+        })
+    }
+
     /// The wheel scrolls the editor in `StandardWheelEvent` units: 40 browser pixels or one line per notch. With
     /// `editor.mouseWheelZoom`, Cmd or Ctrl without Shift and Alt zooms instead (mouseHandler.ts).
     pub(super) fn editor_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2154,8 +2189,9 @@ impl Workbench {
             pixel_ratio: window.scale_factor(),
         };
         let cursor_look = if focused { self.focused_cursor_look(editor, layout, window, cx) } else { None };
-        if !range.is_empty() {
-            editor.document().tokens.tokenize_viewport(&editor.document().lines, editor.segment(range.start).line, editor.segment(range.end - 1).line);
+        let visible_model_lines = (!range.is_empty()).then(|| (editor.model_line(range.start), editor.model_line(range.end - 1)));
+        if let Some((start, end)) = visible_model_lines {
+            editor.document().tokens.tokenize_viewport(&editor.document().lines, start, end);
         }
         let scroll_left = editor.scroll.left;
         let selections = &editor.selections;
@@ -2246,7 +2282,11 @@ impl Workbench {
                 fold_starts.insert(range.start - 1, decoration == FoldDecoration::Collapsed);
             }
         }
-        let decorations = if range.is_empty() { Vec::new() } else { Self::decorations_on(editor, editor.segment(range.start).line..=editor.segment(range.end - 1).line) };
+        let decorations = visible_model_lines.map_or_else(Vec::new, |(start, end)| Self::decorations_on(editor, start..=end));
+        // wordHighlighter.ts stops on blur: a notebook cell or playground snippet without the focus has none.
+        let word_highlights: Vec<_> = visible_model_lines.filter(|_| !stacked || focused).map_or_else(Vec::new, |(start, end)| {
+            editor.highlights.iter().filter(|(line, _)| (start..=end).contains(line)).collect()
+        });
         let drawn = range
             .map(|view_line| {
                 let segment = editor.segment(view_line);
@@ -2409,8 +2449,7 @@ impl Workbench {
                     }
                     content = content.child(highlight);
                 }
-                // wordHighlighter.ts stops on blur: a notebook cell or playground snippet without the focus has none.
-                for (_, columns) in editor.highlights.iter().filter(|(line, _)| *line == index && (!stacked || focused)) {
+                for (_, columns) in word_highlights.iter().copied().filter(|(line, _)| *line == index) {
                     let (start, end) = layout.range(columns.start, columns.end);
                     let (start, end) = (start * char_width, end * char_width);
                     let mut highlight = div().absolute().top_0().h_full().left(px(start)).w(px(end - start));
@@ -4000,6 +4039,72 @@ mod tests {
         let settings = Arc::new(Mutex::new(settings));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
         (dir, workbench, cx)
+    }
+
+    /// #886: a click on the right half of the letter before a zero-width non-joiner puts the caret before the joiner, so
+    /// typed text lands there and Backspace deletes the letter, not the invisible character.
+    #[gpui::test]
+    fn a_click_before_a_zero_width_character_edits_before_it(cx: &mut TestAppContext) {
+        let (dir, workbench, cx) = workbench_in("zero-width-click", "{}", cx);
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "می\u{200C}روم\n").unwrap();
+        workbench.update_in(cx, |workbench, window, cx| workbench.open_file(file.clone(), true, window, cx));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let (model_id, offset) = workbench.update_in(cx, |workbench, window, _| {
+            let editor = workbench.editors.active().expect("the file is open");
+            let metrics = workbench.editor_metrics(editor, window);
+            // The second letter spans columns 1 to 2.
+            (editor.model_id, gpui::point(gpui::px(metrics.content_left() + 1.6 * metrics.char_width), gpui::px(metrics.line_height / 2.)))
+        });
+        let area = cx.debug_bounds(format!("text-area-{model_id}").leak()).expect("the text area is drawn");
+        cx.simulate_click(area.origin + offset, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let line = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().lines[0].clone());
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        assert_eq!(line(cx), "میx\u{200C}روم", "typed text lands before the character");
+        for expected in ["می\u{200C}روم", "م\u{200C}روم"] {
+            workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command("deleteLeft", Vec::new(), window, cx));
+            cx.run_until_parked();
+            assert_eq!(line(cx), expected);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// mouseHandler.ts: a trackpad pinch supplies Ctrl itself, but still honors mouseWheelZoom, Shift and Alt.
+    #[gpui::test]
+    fn pinch_zooms_editor_text_only_with_mouse_wheel_zoom(cx: &mut TestAppContext) {
+        let (dir, workbench, cx) = workbench_in("pinch", "{}", cx);
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "pinch here").unwrap();
+        workbench.update_in(cx, |workbench, window, cx| workbench.open_file(file, true, window, cx));
+        cx.run_until_parked();
+        let id = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().model_id);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let position = cx.debug_bounds(format!("text-area-{id}").leak()).unwrap().center();
+        let pinch = gpui::PinchEvent { position, delta: 0.1, ..Default::default() };
+        let level = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editor_zoom.level());
+        cx.simulate_event(pinch.clone());
+        assert_eq!(level(cx), 0.);
+        workbench.update(cx, |workbench, cx| {
+            workbench.update_setting("editor.mouseWheelZoom", json!(true));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_event(pinch.clone());
+        let zoomed = level(cx);
+        assert!(zoomed > 0., "spreading two fingers zooms in without a modifier");
+        cx.simulate_event(gpui::PinchEvent { modifiers: gpui::Modifiers { shift: true, ..Default::default() }, ..pinch.clone() });
+        cx.simulate_event(gpui::PinchEvent { modifiers: gpui::Modifiers { alt: true, ..Default::default() }, ..pinch.clone() });
+        cx.simulate_event(gpui::PinchEvent { phase: gpui::TouchPhase::Ended, ..pinch.clone() });
+        cx.simulate_event(gpui::PinchEvent { phase: gpui::TouchPhase::Cancelled, ..pinch.clone() });
+        assert_eq!(level(cx), zoomed);
+        cx.simulate_event(gpui::PinchEvent { delta: -0.1, ..pinch });
+        assert!(level(cx) < zoomed);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// #482: a row carries the model line of the frame it was drawn in, so once an edit leaves the model with fewer

@@ -322,6 +322,31 @@ fn the_focused_cell_is_the_code_editor_the_workbench_edits(cx: &mut TestAppConte
     run(&workbench, "notebook.cell.insertCodeCellBelow", cx);
     run(&workbench, "type", cx);
     assert_eq!(sources(&workbench, cx), ["x", "1"]);
+    workbench.update(cx, |workbench, _| {
+        workbench.update_setting("workbench.editor.showTabs", json!("none"));
+        assert_eq!(workbench.window_title(), "Untitled-1.ipynb");
+        assert_eq!(workbench.command_center_label(), "● Untitled-1.ipynb");
+    });
+}
+
+#[gpui::test]
+fn a_pinch_over_an_inactive_cell_zooms_without_moving_focus(cx: &mut TestAppContext) {
+    let cells = json!([
+        { "cellKind": 2, "language": "python", "source": "a = 1", "outputs": [], "metadata": {} },
+        { "cellKind": 2, "language": "python", "source": "b = 2", "outputs": [], "metadata": {} },
+    ]);
+    let (workbench, cx, _) = workbench_with_cells(cells, cx);
+    let handle = workbench.update(cx, |workbench, _| {
+        workbench.update_setting("editor.mouseWheelZoom", json!(true));
+        assert_eq!(workbench.active_notebook_editor().unwrap().focus, 0);
+        workbench.host.notebooks.models[0].cells[1].handle
+    });
+    let position = cx.debug_bounds(format!("notebook-cell-editor-{handle}").leak()).unwrap().center();
+    cx.simulate_event(gpui::PinchEvent { position, delta: 0.1, ..Default::default() });
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.editor_zoom.level() > 0.);
+        assert_eq!(workbench.active_notebook_editor().unwrap().focus, 0);
+    });
 }
 
 #[gpui::test]
