@@ -35,27 +35,14 @@ fn linux_windows_carry_the_icon_and_share_one_decode() {
     assert_eq!(first.dimensions(), (WINDOW_ICON_SIZE, WINDOW_ICON_SIZE));
 }
 
-/// rdprail-shell's `app_list_key_from_file` (weston-mirror, WSLg 1.0.71): the file name without `.desktop`, then the
-/// part after its last dot unless that dot is the first or the last character.
-fn wslg_desktop_file_key(file: &str) -> &str {
-    let stem = file.strip_suffix(".desktop").expect("a desktop file");
-    match stem.rfind('.') {
-        Some(dot) if dot != 0 && dot + 1 < stem.len() => &stem[dot + 1..],
-        _ => stem,
-    }
-}
-
 #[test]
 fn on_wslg_wayland_the_app_id_is_the_key_wslg_gives_the_desktop_file() {
     let name = crate::product::linux_desktop_name().expect("port/product.json names the desktop file");
-    let file = format!("{name}.desktop");
-    assert_eq!(app_id(Some(name.clone()), true).as_deref(), Some(wslg_desktop_file_key(&file)));
-    assert_eq!(app_id(Some("com.rokartur.rscode".into()), true).as_deref(), Some("rscode"));
+    assert_eq!(app_id(Some(name.clone()), true).as_deref(), Some("rscode"));
     // Elsewhere (X11's WM_CLASS, other compositors) the app id stays the desktop file's name, its StartupWMClass.
     assert_eq!(app_id(Some(name.clone()), false), Some(name));
     // Names WSLg keys whole stay whole.
     for whole in ["rscode", ".rscode", "rscode."] {
-        assert_eq!(app_id(Some(whole.into()), true).as_deref(), Some(wslg_desktop_file_key(&format!("{whole}.desktop"))));
         assert_eq!(app_id(Some(whole.into()), true).as_deref(), Some(whole));
     }
     assert_eq!(app_id(None, true), None);
