@@ -63,6 +63,17 @@ impl Workbench {
             .detach();
             Outcome::Pending(receiver)
         });
+        // `TriggerWordHighlightAction` (wordHighlighter.ts): trigger a fresh word highlight query at the active cursor.
+        self.commands.register("editor.action.wordHighlight.trigger", |workbench, _, _, cx| {
+            workbench.document_highlights.key = None;
+            workbench.document_highlights.ranges.clear();
+            workbench.document_highlights.has_query = true;
+            if let Some(editor) = workbench.editors.active_mut() {
+                editor.refresh_highlights();
+            }
+            cx.notify();
+            Outcome::done()
+        });
     }
 
     /// wordHighlighter.ts `moveNext` and `moveBack`: the cursor to the start of the highlight after (before) the one

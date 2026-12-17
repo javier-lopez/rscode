@@ -160,3 +160,18 @@ fn f7_and_shift_f7_go_through_the_word_highlights(cx: &mut TestAppContext) {
     run(&workbench, cx, "editor.action.wordHighlight.next");
     assert_eq!(cursor(&workbench, cx), (1, 0));
 }
+
+/// `editor.action.wordHighlight.trigger` forces a fresh word highlight query at the active cursor.
+#[gpui::test]
+fn word_highlight_trigger_command_refreshes_highlights(cx: &mut TestAppContext) {
+    let (workbench, cx, receiver, _) = open(cx, "highlights-trigger", "foo\nbar foo\n");
+    workbench.update(cx, |workbench, _| workbench.language_features.register(REGISTER, vec![json!(9), json!("*")]));
+    run(&workbench, cx, "editor.action.wordHighlight.trigger");
+    answer(&receiver, "$provideDocumentHighlights", json!([{ "range": range(1, 1, 4), "kind": 2 }, { "range": range(2, 5, 8), "kind": 1 }]), cx);
+    assert_eq!(highlights(&workbench, cx), [(0, 0..3), (1, 4..7)]);
+
+    // Trigger again inside an existing highlight. The provider's new answer must replace the old ranges.
+    run(&workbench, cx, "editor.action.wordHighlight.trigger");
+    answer(&receiver, "$provideDocumentHighlights", json!([{ "range": range(2, 5, 8), "kind": 1 }]), cx);
+    assert_eq!(highlights(&workbench, cx), [(1, 4..7)]);
+}
