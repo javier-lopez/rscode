@@ -134,11 +134,15 @@ export async function copyAppFiles(app: string, extensionsDir: string, platform:
 	const tsExtension = join(app, 'extensions/typescript-language-features');
 	install(join(extensionsDir, 'json-language-features'), ['vscode-languageclient'], tsExtension);
 	const tsrs = await copyTsrs(tsExtension, platform, arch);
+	writeDistEntry(tsExtension);
 	install(extensionsDir, ['typescript'], join(app, 'extensions'));
 	// The extension host bundle keeps its packages external; codicons and ripgrep are read by the workbench and search,
 	// vscode-languagedetection by the language detection worker.
 	const hostPackages = ['@vscode/proxy-agent', '@vscode/ripgrep-universal', '@vscode/spdlog', 'http-proxy-agent', 'https-proxy-agent', 'kerberos', 'minimist', 'undici', 'vscode-regexpp', '@vscode/codicons', '@vscode/vscode-languagedetection'];
 	install(vscodeSrc, hostPackages, app);
+	// Extensions such as swiftlang.swift-vscode load node-pty from <appRoot>/node_modules, where VS Code ships it; the port
+	// ships its own on Bun's pseudo-terminal (port/node-pty, rscode#1256).
+	cpSync(join(root, 'port/node-pty'), join(app, 'node_modules/node-pty'), { recursive: true, filter: source => !source.endsWith('.test.ts') });
 	// The encoding guess worker (encoding_guess/worker.mjs, embedded in the binary) loads these from the app's
 	// node_modules; upstream's notices come from its build, so their licenses are appended to the shipped copy.
 	const guessPackages = ['jschardet', '@vscode/iconv-lite-umd'];
@@ -172,6 +176,14 @@ export async function copyAppFiles(app: string, extensionsDir: string, platform:
 	const dangling = (await Bun.$`find ${app} -type l ${['!', '-exec', 'test', '-e', '{}', ';', '-print', '-delete']}`.text()).split('\n').filter(Boolean);
 	console.log(`removed ${dangling.length} links to packages that are not shipped`);
 	return copiedEntries;
+}
+
+// Upstream's release build ships typescript-language-features as dist/extension.js; the port ships its `out`, where
+// port/patches/extensions-typescript-language-features.patch adds tsrs. vue.volar finds the extension by resolving
+// dist/extension.js (rscode#422), so that path loads out/extension.js.
+export function writeDistEntry(extension: string) {
+	mkdirSync(join(extension, 'dist'), { recursive: true });
+	writeFileSync(join(extension, 'dist/extension.js'), "module.exports = require('../out/extension.js');\n");
 }
 
 function notice(title: string, url: string, license: string) {
