@@ -232,6 +232,25 @@ fn the_output_view_shows_in_the_panel_and_takes_the_focus_from_the_groups(cx: &m
 }
 
 #[gpui::test]
+fn a_file_opens_in_an_editor_group_while_the_output_panel_has_the_focus(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("output-panel-open", &["a.txt"], cx);
+    std::fs::write(dir.join("renderer.log"), "started\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "b").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.output.register_window_log(dir.join("renderer.log"));
+        workbench.show_output_channel(crate::output::WINDOW_LOG_ID, false, window, cx);
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert_eq!(workbench.editors.id, crate::editor::PANEL_GROUP);
+        workbench.open_disk_resource("file", dir.join("b.txt"), false, window, cx);
+    });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| assert_ne!(workbench.editors.id, crate::editor::PANEL_GROUP));
+    assert_eq!(groups(&workbench, cx), (vec![vec!["a.txt".to_string(), "b.txt".to_string()]], 0));
+}
+
+#[gpui::test]
 fn close_editors_in_other_groups_leaves_the_active_group(cx: &mut TestAppContext) {
     let (_dir, workbench, cx) = workbench_with("close-others", &["a.txt"], cx);
     cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-\\"));
@@ -976,5 +995,42 @@ fn a_click_on_a_tab_of_an_earlier_frame_acts_on_the_editor_it_drew(cx: &mut Test
     press(last, MouseButton::Left, 2, cx);
     press(last, MouseButton::Middle, 1, cx);
     workbench.read_with(cx, |workbench, _| assert_eq!((name(workbench), workbench.editors.editors.len()), ("b.txt".to_string(), 1)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// editorGroupView.ts: an empty group has no editor for the wheel to scroll. A restored group left empty (a custom
+/// editor that did not come back) crashed on a wheel notch over it while another group was active (rscode#1186).
+#[gpui::test]
+fn the_wheel_over_an_empty_inactive_group_does_nothing(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-groups-wheel-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    std::fs::write(dir.join("User/settings.json"), r#"{ "workbench.editor.closeEmptyGroups": false }"#).unwrap();
+    std::fs::write(dir.join("a.txt"), "hello world").unwrap();
+    let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+    let (workbench, cx) = cx.add_window_view(|window, cx| {
+        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.open_file(dir.join("a.txt"), true, window, cx);
+        workbench
+    });
+    cx.run_until_parked();
+    run(&workbench, "workbench.action.splitEditor", cx);
+    run(&workbench, "workbench.action.closeActiveEditor", cx);
+    run(&workbench, "workbench.action.focusPreviousGroup", cx);
+    let (left, right) = workbench.read_with(cx, |workbench, _| (workbench.groups_in_grid_order()[0], workbench.groups_in_grid_order()[1]));
+    let left_id = workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.id, left, "the left group is active");
+        assert!(workbench.editors.group_tabs(right).0.is_empty(), "the right group is empty");
+        workbench.editors.active().unwrap().model_id
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds(format!("text-area-{left_id}").leak()).unwrap();
+    let over_right = gpui::point(bounds.right() + bounds.size.width / 2., bounds.center().y);
+    cx.simulate_event(gpui::ScrollEvent { position: over_right, delta: gpui::ScrollDelta::Lines(gpui::point(0., -3.)), ..Default::default() });
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| assert_eq!(workbench.editors.id, left, "the wheel leaves the active group"));
     std::fs::remove_dir_all(dir).unwrap();
 }

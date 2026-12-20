@@ -16,7 +16,7 @@ Three types in `app/src/editor.rs` carry the state:
 
 **Invariant:** the caller of an edit hands the returned `ContentChanged` to `app/src/workbench/model_events.rs::model_content_changed`, and a cursor move without an edit goes to `app/src/workbench/model_events.rs::cursor_position_changed`. The host hears the change first, then the listeners of the model and of the active code editor run. An edit the host does not see breaks every language feature of the document.
 
-An editor that shares its model with another editor follows the other's edits from the model's edit log: `app/src/editor/edit.rs::sync_with_model` moves its cursors and folds to the new version. It runs at the top of the Workbench's `render` (`app/src/workbench/folding_providers.rs::sync_editors`), before any step reads a cursor: a cursor left past the end of a shortened line panics the first word lookup (rscode#909).
+An editor that shares its model with another editor follows the other's edits from the model's edit log: `app/src/editor/edit.rs::sync_with_model` moves its cursors and folds to the new version. It runs at the top of the Workbench's `render` (`app/src/workbench/folding_providers.rs::sync_editors`), before any step reads a cursor: a cursor left past the end of a shortened line panics the first word lookup (rscode#909). It visits every code editor `app/src/editor.rs::EditorGroup::active` can return: the tabs of every group, the models without a tab, the diff and multi diff side editors, the merge input editors and the peek editors, which share the model of the file they preview.
 
 ## Positions and units
 
@@ -47,6 +47,7 @@ Undo is one service for the window (`app/src/undo_redo.rs`). A model pushes its 
 `app/src/workbench/editor_view.rs` draws the editor part: tabs, breadcrumbs and the code editor's view parts in upstream's order (margin, current line, selections, indent guides, text, cursors, overview ruler). `app/src/editor/view.rs` computes the viewport: which lines are in view, the scroll size, reveal. The minimap is `app/src/editor/minimap.rs`.
 
 - The view shapes and draws only the lines in view (`app/src/workbench/editor_view.rs::editor_lines`).
+- Non-ASCII lines cache shaped glyph cluster positions (`app/src/editor/injected_text.rs::ShapedLineCache`) measured with GPUI (`app/src/workbench/editor_view/injected_text_view.rs::measure_line_text_x`) so cursor placement, selections, word wrapping and hit-testing follow shaped clusters while basic ASCII lines keep monospace column math.
 - Injected text (inlay hints, ghost text, color boxes) moves every later x of its line. Every column-to-x conversion goes through the line layout of `app/src/editor/injected_text.rs`.
 - Text input from the OS (IME, dead keys) arrives through GPUI's input handler in `app/src/workbench/text_input.rs`, after keybindings.
 - A scroll of the editor notifies only the editor part view ([workbench.md](workbench.md), "Layout").

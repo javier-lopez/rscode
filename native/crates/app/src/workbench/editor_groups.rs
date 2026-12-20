@@ -546,9 +546,7 @@ impl Workbench {
         self.leave_panel_group();
         let groups = self.groups_in_grid_order();
         let keep = groups[0];
-        // `pop` takes the last group in grid order first.
-        let order: Vec<u32> = groups.into_iter().collect();
-        match self.close_all_in_groups(order, keep, false, window, cx) {
+        match self.close_all_in_groups(groups, keep, false, window, cx) {
             Outcome::Ready(_) => {
                 self.remove_empty_groups(window, cx);
                 Outcome::done()
