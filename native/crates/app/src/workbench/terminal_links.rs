@@ -1,4 +1,4 @@
-//! terminalContrib/links: Cmd+click (the `editor.multiCursorModifier` opposite) on a URL or a file path in the
+//! terminalContrib/links: Cmd+click (Ctrl+click off macOS; the `editor.multiCursorModifier` opposite) on a URL or a file path in the
 //! terminal opens it, URLs through terminalUriLinkDetector.ts and paths with their line and column suffix through
 //! terminalLocalLinkDetector.ts. Links are read from the whole wrapped line; the hovered link is underlined while
 //! the modifier is down and shows terminalLinkManager.ts's hover ("Follow link (cmd + click)"). Links of
@@ -18,6 +18,7 @@ use super::model_events::Cursor;
 use crate::editor::Reveal;
 use crate::editor::marker_decorations::validate;
 use crate::editor::{Selection, VerticalReveal};
+use crate::keybindings::{OS, Os, ctrl_cmd};
 use crate::link_computer::compute_links;
 use crate::terminal::link_parsing::detect_links;
 use crate::workbench::editor_options::MULTI_CURSOR_MODIFIER;
@@ -190,13 +191,18 @@ impl Workbench {
     }
 
     pub(super) fn terminal_link_modifier(&self, modifiers: Modifiers) -> bool {
-        // `editor.multiCursorModifier` alt (the default) makes Cmd the link modifier.
-        if self.setting(MULTI_CURSOR_MODIFIER.key) == "ctrlCmd" { modifiers.alt } else { modifiers.platform }
+        // `editor.multiCursorModifier` alt (the default) makes Cmd the link modifier, Ctrl off macOS.
+        if self.setting(MULTI_CURSOR_MODIFIER.key) == "ctrlCmd" { modifiers.alt } else { ctrl_cmd(OS, modifiers) }
     }
 
     /// `_getLinkHoverString`: "[Follow link](target) (cmd + click)", the click label after the modifier.
     fn terminal_link_hover_text(&self, hovered: &HoveredLink) -> String {
-        let click = if self.setting(MULTI_CURSOR_MODIFIER.key) == "ctrlCmd" { crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#terminalLinkHandler.followLinkAlt.mac"), "option + click") } else { crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#terminalLinkHandler.followLinkCmd"), "cmd + click") };
+        let click = match (self.setting(MULTI_CURSOR_MODIFIER.key) == "ctrlCmd", OS == Os::Macintosh) {
+            (true, true) => crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#terminalLinkHandler.followLinkAlt.mac"), "option + click"),
+            (true, false) => crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#terminalLinkHandler.followLinkAlt"), "alt + click"),
+            (false, true) => crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#terminalLinkHandler.followLinkCmd"), "cmd + click"),
+            (false, false) => crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/links/browser/terminalLinkManager#terminalLinkHandler.followLinkCtrl"), "ctrl + click"),
+        };
         // The hover's markdown only links schemes, so a path links through its file URI. Terminal output is
         // untrusted: characters that could end the link and start another are percent-encoded.
         let (target, label) = match &hovered.link {
@@ -758,7 +764,7 @@ mod tests {
             // The hover anchors on the painted pane.
             workbench.terminal_view.pane_bounds.insert(id, Bounds::new(point(px(0.), px(0.)), size(px(400.), px(200.))));
             let (bold_weight, normal_weight) = (gpui::FontWeight::BOLD, gpui::FontWeight::NORMAL);
-            workbench.terminal_view.metrics = Some(grid::CellMetrics { family: "Menlo".into(), font_size: 12., bold_weight, normal_weight, line_height: 1., letter_spacing: 0., cell_width: 7., dom_cell_width: 7.2, cell_height: 16., descent: 3.3, scale: 2. });
+            workbench.terminal_view.metrics = Some(grid::CellMetrics { family: "Menlo".into(), fallbacks: None, font_size: 12., bold_weight, normal_weight, line_height: 1., letter_spacing: 0., cell_width: 7., dom_cell_width: 7.2, cell_height: 16., descent: 3.3, scale: 2. });
             workbench.terminal_data(id, "go \u{1F980} run:task now".as_bytes(), window, cx);
             let start = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTerminalService", method: "$startLinkProvider".into(), args: Vec::new() };
             drop(workbench.handle_terminal_request(start, window, cx));

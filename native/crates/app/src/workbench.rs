@@ -67,13 +67,15 @@ mod lifecycle;
 mod editor_commands;
 mod editor_menus;
 mod add_tab;
-mod editor_options;
+pub(crate) mod editor_options;
 mod side_by_side_editor;
 mod editor_type_picker;
 mod breadcrumbs;
 mod editor_message;
 pub mod editor_status;
 mod editor_view;
+#[cfg(target_os = "linux")]
+pub(crate) use editor_view::font_info::warm_linux_monospace;
 mod explorer_actions;
 pub(crate) mod extension_bisect;
 pub(crate) mod extension_management;
@@ -123,6 +125,7 @@ pub mod walkthrough_part;
 mod hover;
 pub(crate) mod host_requests;
 mod input_box_view;
+mod input_snippet;
 mod keybindings_editor_view;
 mod keyboard;
 mod markdown_document;
@@ -161,6 +164,7 @@ mod notebook_outline;
 mod notebook_status_bar;
 mod notebooks;
 pub(crate) use notebooks::notebook_cells;
+pub(crate) use backup_tracker::{backup_folders_in_use, empty_window_backup_folder};
 mod notifications_view;
 mod panel;
 mod part_grid;
@@ -182,6 +186,12 @@ mod terminal_contrib;
 mod terminal_find;
 mod terminal_links;
 mod terminal_suggest;
+mod editor_navigation;
+mod editor_moves;
+#[cfg(test)]
+mod command_coverage;
+#[cfg(test)]
+mod context_key_coverage;
 mod editor_quick_access;
 mod terminal_quick_access;
 mod terminal_history;
@@ -391,6 +401,8 @@ pub struct Workbench {
     extension_locks: extension_locks::ExtensionLocks,
     /// The start of the host `stop_extension_host` last stopped, whose exit is expected.
     pub(crate) extension_host_stopped: Option<u32>,
+    /// The recent crashes of the window's extension hosts, which limit the automatic restarts.
+    extension_host_crashes: extension_host_restart::CrashTracker,
     /// How `open_window` runs this window's hosts; `None` in a workbench a test builds, whose restart starts no host.
     pub(crate) host_launch: Option<crate::extension_host_start::HostLaunch>,
     /// extensionsProposedApi.ts of this window, for the extensions a host restart scans again.
@@ -440,6 +452,7 @@ pub struct Workbench {
     code_editors: code_editors::CodeEditors,
     cursor_blink: std::cell::RefCell<editor_view::cursor_blink::CursorBlink>,
     unicode_highlight: unicode_highlight::UnicodeHighlight,
+    find_soon: model_events::FindSoon,
     unusual_line_terminators: unusual_line_terminators::UnusualLineTerminators,
     auto_save: auto_save::AutoSave,
     text_files: text_files::TextFiles,
@@ -767,6 +780,7 @@ impl Render for Workbench {
             .children(self.banner_part(window, cx))
             .child(self.middle_section(viewport, window, cx))
             .children(status_bar);
+        self.cancel_hidden_panel_selection();
         let modal_editor = self.modal_group_widget(window, cx);
         let profile_icon_picker = self.profile_icon_picker(window, cx);
         // The overlays show in the active window of the workbench, this one unless an editor window is.
@@ -829,8 +843,9 @@ impl Render for Workbench {
                 }
             }))
             .child(self.aria_live_region())
-            .capture_any_mouse_down(cx.listener(|workbench, _, window, cx| {
+            .capture_any_mouse_down(cx.listener(|workbench, event: &gpui::MouseDownEvent, window, cx| {
                 workbench.cancel_keybinding_repeat();
+                workbench.cancel_terminal_selection_on_press(event.button);
                 workbench.user_activity(cx);
                 // menubar.ts: a press outside the focused bar is a focus out.
                 if workbench.menubar_focus.state == menubar::MenubarState::Focused {
@@ -875,6 +890,7 @@ impl Workbench {
             extension_host_starts: 0,
             extension_locks: Default::default(),
             extension_host_stopped: None,
+            extension_host_crashes: Default::default(),
             host_launch: None,
             proposed_api: exthost::proposed_api::ProposedApi::unbuilt(),
             proxy_auth: proxy_auth::ProxyAuth::default(),
@@ -913,6 +929,7 @@ impl Workbench {
             code_editors: Default::default(),
             cursor_blink: Default::default(),
             unicode_highlight: Default::default(),
+            find_soon: Default::default(),
             unusual_line_terminators: Default::default(),
             auto_save: Default::default(),
             text_files: Default::default(),
@@ -1147,6 +1164,8 @@ impl Workbench {
         workbench.register_centered_layout_actions();
         workbench.register_editor_group_actions();
         workbench.register_editor_quick_access_commands();
+        workbench.register_editor_navigation_actions();
+        workbench.register_editor_move_actions();
         workbench.register_editor_menu_commands();
         workbench.register_webview_actions();
         workbench.register_history_actions();
@@ -1331,6 +1350,8 @@ impl Workbench {
 
     /// `open_file` of a resource of a disk provider (`on_disk`): a file or a user data file.
     pub(super) fn open_disk_resource(&mut self, scheme: &str, path: PathBuf, pinned: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // with the focus in the Output panel's editor the file opened inside the Output view; a file opens in an editor group.
+        self.leave_panel_group();
         let revealed = self.reveal_group(&Value::Null, |editor| editor.document().is(scheme, &path));
         if revealed.is_none() && self.enter_modal_group_for_all(window, cx) {
             return self.open_file_in_active_group(scheme, path, pinned, window, cx);
@@ -1350,8 +1371,8 @@ impl Workbench {
     }
 
     pub(super) fn open_file_in_active_group(&mut self, scheme: &str, path: PathBuf, pinned: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // The group of a side by side editor opens the file, not its secondary side's.
-        self.leave_side_group();
+        // The group of a side by side editor opens the file, not its secondary side's; nor does the panel's editor.
+        self.leave_panel_group();
         if path.to_string_lossy().ends_with(crate::search_editor::SEARCH_EDITOR_EXT) {
             return self.open_search_editor_file(path, pinned, window, cx);
         }
@@ -1391,8 +1412,17 @@ impl Workbench {
 
     /// Keeps the Explorer selection and the extension host in step with the group.
     fn editors_changed(&mut self, cx: &mut Context<Self>) {
+        self.editors_changed_with_terminal(None, cx);
+    }
+
+    /// A terminal reveal can keep input in a different visible pane. Use its owner throughout the update.
+    fn editors_changed_with_terminal(&mut self, terminal: Option<u32>, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.editors.closed_last_editor) {
             self.close_group_if_empty(self.editors.id);
+        }
+        self.editors.record_active_tab();
+        if let Some(opened) = self.editors.opened_editor.take() {
+            self.ensure_editor_limit(Some(opened));
         }
         self.editors.columns = if self.editors.has_several_groups() { self.groups_in_grid_order() } else { Vec::new() };
         for closed in std::mem::take(&mut self.editors.closed) {
@@ -1409,7 +1439,8 @@ impl Workbench {
         self.notebook_variables_editor_changed(cx);
         self.drop_closed_search_editors();
         self.drop_closed_playground();
-        self.sync_terminal_editors(cx);
+        self.sync_terminal_editors(terminal, cx);
+        self.sync_walkthrough_tabs();
         self.sync_preferences_editors(cx);
         self.load_search_editor_widget();
         self.find_editor_changed();
@@ -1476,6 +1507,8 @@ impl Workbench {
     fn navigation_button(&self, icon: &'static str, title: &'static str, command: &'static str, enabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         self.icon(icon, 22., 16., self.navigation_icon_color(enabled))
             .id(command)
+            .debug_selector(move || command.to_owned())
+            .flex_shrink_0()
             .rounded(px(4.))
             .when(enabled, |button| {
                 button.cursor_pointer().hover(|button| button.bg(self.color("toolbar.hoverBackground"))).on_click(cx.listener(move |workbench, _, window, cx| {
@@ -1533,10 +1566,15 @@ impl Workbench {
         let disabled = self.color("disabledForeground");
         let command_center = div()
             .id("command-center-center")
+            .debug_selector(|| "command-center-center".into())
             .flex()
             .items_center()
-            // .command-center-center is 38vw wide plus its border (titlebarpart.css).
-            .w(px(viewport_width * 0.38 + 2.))
+            // .command-center-center is 38vw wide, at most 600px, plus its border (titlebarpart.css); it shrinks
+            // between the menu bar and the actions instead of overlapping them in a narrow window.
+            .w(px((viewport_width * 0.38).min(600.) + 2.))
+            .flex_shrink(1.)
+            .min_w_0()
+            .overflow_hidden()
             .relative()
             .cursor_pointer()
             .h(px(24.))
@@ -1552,13 +1590,13 @@ impl Workbench {
             // share the width (`flex: 1`) around commandCenterControl.ts's `circleSmallFilled` spacer.
             .map(|center| match self.command_center_debug_actions(window, cx) {
                 Some(actions) => center
-                    .w(px(viewport_width * 0.38 + 2. + 24.))
+                    .w(px((viewport_width * 0.38).min(600.) + 2. + 24.))
                     .pl(px(12.))
                     .pr(px(12.))
                     .child(actions.flex_1().min_w_0().overflow_hidden())
                     .child(div().debug_selector(|| "command-center-spacer".into()).px(px(8.)).opacity(0.5).child(self.icon("circle-small-filled", 16., 16., self.color("commandCenter.foreground"))))
                     .child(div().debug_selector(|| "command-center-label".into()).flex_1().min_w_0().child(div().pl(px(8.)).child(self.command_center_label()))),
-                None => center.child(div().debug_selector(|| "command-center-label".into()).child(self.command_center_label())),
+                None => center.child(div().debug_selector(|| "command-center-label".into()).min_w_0().overflow_hidden().whitespace_nowrap().child(self.command_center_label())),
             })
             .child(self.hover_target("command-center", HoverContent::Text(self.command_center_tooltip()), HoverOptions::instant()))
             .on_mouse_down(MouseButton::Right, cx.listener(show_command_center_context_menu))
@@ -1576,7 +1614,7 @@ impl Workbench {
         // commandCenterControl.ts: the center is a nested toolbar, a tab stop of its own after the navigation buttons'.
         let title_item = |bar: &'static str, key: &str, item: Stateful<Div>, cx: &gpui::App| self.action_bar_item_with_tab_stop(bar, key, key == "center", item, cx).into_any_element();
         let title_bar_toolbar = |bar: &'static str, toolbar: Div, cx: &mut Context<Self>| self.action_bar(bar, false, toolbar, cx);
-        let title = div().id("window-title").flex().items_center().map(|title| match command_center_visible {
+        let title = div().id("window-title").flex().items_center().min_w_0().max_w_full().map(|title| match command_center_visible {
             // commandCenterControl.ts: the navigation buttons and the center are `MenuId.CommandCenter`'s toolbar.
             true => {
                 let mut items = Vec::new();
@@ -1587,7 +1625,7 @@ impl Workbench {
                     items.push(title_item(command_center_bar, "forward", forward, cx));
                 }
                 items.push(title_item(command_center_bar, "center", command_center, cx));
-                title.child(title_bar_toolbar(command_center_bar, div().flex().items_center().children(items), cx)).child(div().w(px(6.)))
+                title.child(title_bar_toolbar(command_center_bar, div().flex().items_center().min_w_0().children(items), cx)).child(div().w(px(6.)).flex_shrink_0())
             }
             false if native_title => title,
             false => title.text_size(px(12.)).text_color(foreground).debug_selector(|| "window-title".into()).child(self.window_title()),
@@ -1618,13 +1656,18 @@ impl Workbench {
             false => (6.5 - lift + 0.5, 22.),
         };
         // titlebarpart.css `.mac .titlebar-container`: line-height 22px.
-        let center = div().absolute().top(px(top)).w_full().h(px(line)).flex().justify_center().items_center().line_height(px(22.)).opacity(opacity).child(title);
+        // titlebarpart.css `.has-center`: the left and right areas grow equally around the center, whose
+        // `min-width: 0` and 10px margins keep it clear of the menu bar and the actions as the window narrows.
+        let center = div().mt(px(top)).mx(px(10.)).h(px(line)).flex().flex_shrink(1.).min_w_0().justify_center().items_center().line_height(px(22.)).opacity(opacity).child(title);
         // titlebarPart.ts `createActionToolBarMenus`: the editor actions and a separator before the layout actions, whose
         // Customize Layout moves into the overflow then (layoutActions.ts `EditorActionsInTitleBar`).
         let editor_actions = !auxiliary && self.title_bar_has_editor_actions();
+        // The editor actions, the global actions' leading and navigation buttons and the overflow share one key context
+        // (it clones every setting's context key); a compact window shows no global actions.
+        let context = std::cell::OnceCell::new();
         let mut editor_action_items = Vec::new();
         if editor_actions && self.editors.active_index().is_some() {
-            editor_action_items = self.editor_title_primary_actions(Some(actions_bar), foreground, window, cx);
+            editor_action_items = self.editor_title_primary_actions(Some(actions_bar), foreground, &context, window, cx);
             editor_action_items.push(div().w(px(1.)).h(px(16.)).my(px(3.)).mx(px(4.)).bg(disabled).into_any_element());
         }
         let side_bar_toggle = if self.side_bar_visible() { "layout-sidebar-left" } else { "layout-sidebar-left-off" };
@@ -1641,10 +1684,9 @@ impl Workbench {
         }
         // titlebarPart.ts `createActionToolBar`: the editor, layout and global actions are one toolbar, one tab stop.
         let mut actions = Vec::new();
-        // The global actions' leading and navigation buttons and the overflow share one key context; a compact window shows none.
-        let global_context = (!compact).then(|| self.key_context(window));
+        let global_context = (!compact).then(|| context.get_or_init(|| self.key_context(window)));
         // titlebarPart.ts: `MenuId.TitleBar`'s `0_leading` group and a separator lead the toolbar, but in a compact window.
-        if let Some(context) = &global_context {
+        if let Some(context) = global_context {
             let leading = self.title_bar_global_buttons(TITLE_BAR_LEADING_GROUP, foreground, context, cx);
             if !leading.is_empty() {
                 actions.extend(leading.into_iter().map(|(id, button)| title_item(actions_bar, &id, button, cx)));
@@ -1700,7 +1742,7 @@ impl Workbench {
             }
         }
         // titlebarPart.ts: the global actions (`MenuId.TitleBar`, the bell) come after the layout controls.
-        if let Some(context) = &global_context {
+        if let Some(context) = global_context {
             let global = self.title_bar_global_buttons("navigation", foreground, context, cx);
             actions.extend(global.into_iter().map(|(id, button)| title_item(actions_bar, &id, button, cx)));
         }
@@ -1726,23 +1768,31 @@ impl Workbench {
             actions.push(title_item(actions_bar, "manage", manage, cx));
         }
         // The toolbar's overflow ends it: the editor actions' secondary ones, Customize Layout and the other global groups.
-        let global_overflow = global_context.as_ref().is_some_and(|context| !self.title_bar_global_secondary_actions(context).is_empty());
+        let global_overflow = global_context.is_some_and(|context| !self.title_bar_global_secondary_actions(context).is_empty());
         if editor_actions && (layout_control_enabled && !named_layouts_control || self.editors.active_index().is_some()) || global_overflow {
             let more = self.editor_title_more_button(foreground, true, cx);
             actions.push(title_item(actions_bar, "more", more, cx));
         }
         let right = div()
-            .absolute()
-            .top(px(7.5 - lift))
+            .flex_grow(1.)
+            .flex_basis(px(0.))
+            .pt(px(7.5 - lift))
             // On Windows and in a frameless Linux window the toolbar ends at the window controls.
-            .right(px(if OS == Os::Windows || linux_controls { 138. + 12. } else { 12. }))
+            .pr(px(if OS == Os::Windows || linux_controls { 138. + 12. } else { 12. }))
             .opacity(opacity)
             .flex()
-            .gap(px(4.))
-            .when(OS == Os::Windows, |right| right.occlude())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .when(!compact, |right| right.children(self.update_title_bar_entry(update_bar, !auxiliary, cx)))
-            .child(title_bar_toolbar(actions_bar, div().flex().gap(px(4.)).children(actions), cx));
+            .justify_end()
+            // Only the actions themselves are no-drag (titlebarpart.css `.titlebar-right` contents); the empty
+            // growing area left of them stays part of the bar's drag region.
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .when(OS == Os::Windows, |actions| actions.occlude())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(!compact, |actions| actions.children(self.update_title_bar_entry(update_bar, !auxiliary, cx)))
+                    .child(title_bar_toolbar(actions_bar, div().flex().gap(px(4.)).children(actions), cx)),
+            );
         // titlebarPart.ts `updateStyles`: an auxiliary title bar keeps `titleBar.border` under the modern UI.
         let border = self.theme.color("titleBar.border").filter(|_| auxiliary);
         div()
@@ -1750,12 +1800,17 @@ impl Workbench {
             .relative()
             .h(px(height))
             .flex_none()
+            .flex()
             .when_some(background, |bar, background| bar.bg(background))
             .when_some(border, |bar, border| bar.border_b_1().border_color(border))
+            // titlebarPart.ts `createContentArea` off macOS: the app icon and the custom menu bar (`title_bar_left`)
+            // in the growing left area; on macOS an empty area of the same weight keeps the center centered.
+            .map(|bar| match OS != Os::Macintosh {
+                true => bar.child(self.title_bar_left(auxiliary, foreground, global_context, window, cx).flex_grow(1.).flex_basis(px(0.)).h_full().opacity(opacity)),
+                false => bar.child(div().flex_grow(1.).flex_basis(px(0.))),
+            })
             .child(center)
             .child(right)
-            // titlebarPart.ts `createContentArea` off macOS: the app icon and the custom menu bar (`title_bar_left`).
-            .when(OS != Os::Macintosh, |bar| bar.child(self.title_bar_left(auxiliary, foreground, global_context.as_ref(), window, cx).absolute().left_0().top_0().h_full().opacity(opacity)))
             // titlebarPart.ts on Windows: the window controls at the right, and the rest of the bar Windows' caption,
             // which moves, snaps and maximizes the window.
             .when(OS == Os::Windows, |bar| {
@@ -1853,9 +1908,9 @@ impl Workbench {
         let mut items: Vec<_> = containers.map(|(icon, _, title, command, view)| {
             let title = activity_bar_menu::composite_label(command, title);
             let active = view.is_some_and(|view| self.side_bar_view == view) && self.side_bar_visible();
-            let drag_icon = self.codicon_svg(icon);
+            let drag_icon = self.container_drag_icon(icon);
             let icon = if active { self.active_view_icon(icon) } else { self.inactive_view_icon(icon, self.activity_item_foreground("activity", command, window, cx)) };
-            let item = self.activity_composite_item(self.action_bar_item("activity", command, icon.id(command), cx), "activity", command, title, view_containers::IconSvg::File(drag_icon), active, cx)
+            let item = self.activity_composite_item(self.action_bar_item("activity", command, icon.id(command), cx), "activity", command, title, drag_icon, active, cx)
                 .debug_selector(move || command.to_owned())
                 .cursor_pointer()
                 .child(self.composite_hover(title, command, hover))
@@ -1942,7 +1997,7 @@ impl Workbench {
         let active = self.side_bar_view == SideBarView::Testing && self.side_bar_visible();
         let icon = if active { self.active_view_icon("beaker") } else { self.inactive_view_icon("beaker", self.activity_item_foreground("activity", "workbench.view.testing", window, cx)) };
         let command = "workbench.view.testing";
-        Some(self.activity_composite_item(self.action_bar_item("activity", command, icon.id(command), cx), "activity", command, self.testing_view.activity_title, view_containers::IconSvg::File(self.codicon_svg("beaker")), active, cx).debug_selector(move || command.to_owned()).cursor_pointer().child(self.composite_hover(self.testing_view.activity_title, command, hover)).on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| workbench.activity_item_clicked(active, command, event, window, cx))))
+        Some(self.activity_composite_item(self.action_bar_item("activity", command, icon.id(command), cx), "activity", command, self.testing_view.activity_title, self.container_drag_icon("beaker"), active, cx).debug_selector(move || command.to_owned()).cursor_pointer().child(self.composite_hover(self.testing_view.activity_title, command, hover)).on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| workbench.activity_item_clicked(active, command, event, window, cx))))
     }
 
     /// The checked view: a 32px rounded indicator behind the icon (activityaction.css); High Contrast
@@ -1984,6 +2039,13 @@ impl Workbench {
     /// The Explorer: title, then the folder's view with its tree, Outline and Timeline as panes.
     fn side_bar_view(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let foreground = self.foreground_or("sideBar.foreground");
+        // A container the side bar shows but `layout_view_panes` has not laid out (it is in another part now, or its
+        // extension is gone) draws an empty side bar for this frame rather than abort the app (rscode crash report).
+        if let SideBarView::Contributed(id) | SideBarView::Generated(id) = self.side_bar_view
+            && !self.panes_laid_out(view_locations::pane_container(id))
+        {
+            return self.side_bar_frame();
+        }
         if let SideBarView::Contributed(id) = self.side_bar_view {
             return self.contributed_side_bar(id, window, cx);
         }
@@ -2257,7 +2319,7 @@ impl Workbench {
                     .on_click(cx.listener(move |workbench, event: &ClickEvent, window, cx| {
                         let modifiers = event.modifiers();
                         let mode = workbench.list_click_mode();
-                        let multi_select = if mode.alt_multi_select { modifiers.alt } else { modifiers.platform };
+                        let multi_select = mode.multi_select(modifiers);
                         let double_click = event.click_count() == 2;
                         window.focus(&workbench.explorer.focus.clone(), cx);
                         let tree = workbench.folder.as_mut().expect("rows exist only with a folder");
@@ -2475,9 +2537,9 @@ impl Workbench {
 
     /// An icon whose SVG `style` colors.
     fn styled_icon(&self, name: &str, box_size: f32, icon_size: f32, style: impl FnOnce(gpui::Svg) -> gpui::Svg) -> Div {
-        let ids = crate::codicons::icon_ids(name);
-        let icon = match self.product_icons.as_ref().and_then(|theme| theme.svg(&ids, icon_size)) {
-            Some(glyph) => svg().data(glyph.as_bytes()),
+        let ids = self.tree_views.extension_icons.resolve_ids(name);
+        let icon = match self.icon_glyph(&ids, icon_size) {
+            Some(glyph) => svg().data(&glyph),
             None => {
                 let codicon = ids.last().expect("icon_ids starts with the id");
                 svg().external_path(crate::codicons::svg_path(&self.app_root, crate::symbol_icons::svg_name(codicon)).to_string_lossy().into_owned())

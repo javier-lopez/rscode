@@ -2,17 +2,18 @@
 //! connectedTabClipping.ts): the tabs scroll under their own scrollbar, the wheel scrolls them sideways, the active
 //! tab is revealed when it or the bar's widths change, and sticky compact or shrink tabs stay in place.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui::{Context, Div, ExternalPaths, MouseButton, MouseDownEvent, ScrollDelta, ScrollHandle, ScrollEvent, Window, canvas, div, point, prelude::*, px};
+use gpui::{Context, Div, ExternalPaths, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollHandle, ScrollEvent, Window, canvas, div, point, prelude::*, px};
 
 use super::super::Workbench;
 use super::super::add_tab::AddTabPlace;
 use super::super::list_scroll::ListId;
 use super::TabRow;
+use crate::contextkey::KeyContext;
 
 /// multiEditorTabsControl.ts `TAB_WIDTH.fit`: with less room than this left beside them, sticky tabs scroll too.
 const TAB_WIDTH_FIT: f32 = 120.;
@@ -107,13 +108,13 @@ impl Workbench {
     }
 
     /// The tabs of one bar of the active group, `upper` for the sticky tabs' own bar: the sticky ones that stay in
-    /// place, then the scrolled ones with their scrollbar.
-    pub(super) fn tab_bar_tabs(&self, tabs: Range<usize>, upper: bool, height: f32, window: &Window, cx: &mut Context<Self>) -> Div {
+    /// place, then the scrolled ones with their scrollbar. `context`: the group's key context (`text_editor_part`).
+    pub(super) fn tab_bar_tabs(&self, tabs: Range<usize>, upper: bool, height: f32, context: &OnceCell<KeyContext>, window: &Window, cx: &mut Context<Self>) -> Div {
         let group = self.editors.id;
         let scroll = self.tab_scroll(group, upper);
         let active = self.editors.active_index().expect("tab bars are drawn only with an editor open");
         let place = if upper { AddTabPlace::UpperBar } else { AddTabPlace::AfterLastTab { gap: 0. } };
-        let add_tab = self.add_tab_button(group, place, window, cx);
+        let add_tab = self.add_tab_button(group, place, context, window, cx);
         let connected = !upper && self.connected_editor_tabs();
         let sticky_count = self.editors.sticky_count().saturating_sub(tabs.start).min(tabs.len());
         let sticky_width = if sticky_count > 0 { self.sticky_tab_width(tabs.start).unwrap_or_default() * sticky_count as f32 } else { 0. };
@@ -151,6 +152,7 @@ impl Workbench {
             .h_full()
             .flex()
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_tabs_bar_context_menu(group, event.position, window, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(move |workbench, event: &MouseUpEvent, window, cx| workbench.double_click_tabs_container(group, event, window, cx)))
             // multiEditorTabsControl.ts: files dropped on the bar's empty space go after its last tab.
             .on_drop(cx.listener(move |workbench, paths: &ExternalPaths, window, cx| workbench.drop_external_paths_on_tabs(paths.paths().to_vec(), group, end, window, cx)))
             .child(div().flex_none().h_full().flex().children((tabs.start..fixed).map(|index| self.measured_tab(index, index == active, row(index), sizing, window, cx))))

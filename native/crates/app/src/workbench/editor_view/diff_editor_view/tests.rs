@@ -594,3 +594,137 @@ fn editor_localization_keeps_diff_navigation_and_shortcuts(cx: &mut TestAppConte
     assert_eq!(navigate(cx), english);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// overviewRulerFeature.ts: a pointer down on the diff overview is the modified editor's
+/// `delegateVerticalScrollbarPointerDown`, so a press on the track jumps there and the viewport slider drags.
+#[gpui::test]
+fn the_diff_overview_track_and_slider_scroll_the_modified_editor(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, point, px};
+    let (dir, workbench, _receiver, cx) = workbench_in("diff-overview-press", cx);
+    let text: String = (1..=300).map(|line| format!("line {line}\n")).collect();
+    std::fs::write(dir.join("a.txt"), &text).unwrap();
+    // A change in view, so the first diff is not revealed.
+    std::fs::write(dir.join("b.txt"), text.replace("line 2\n", "line 2 changed\n")).unwrap();
+    let args = vec![file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt"))];
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", args, window, cx)));
+    cx.run_until_parked();
+    workbench.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let overview = cx.debug_bounds("diff-overview").expect("the diff draws its overview ruler");
+    let state = |cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            let modified = workbench.editors.active_diff().unwrap().modified_editor.as_ref().unwrap();
+            (modified.scroll.top, modified.vertical_scrollbar(workbench.editors.viewport))
+        })
+    };
+    let (top, bar) = state(cx);
+    assert_eq!(top, 0.);
+    assert!(bar.needed, "300 lines overflow the editor");
+
+    // A press on the track below the slider jumps there.
+    let track = point(overview.center().x, overview.bottom() - px(20.));
+    cx.simulate_mouse_down(track, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(track, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let (jumped, bar) = state(cx);
+    assert!(jumped > 0., "a press on the track scrolls the modified editor");
+
+    // A press on the slider keeps the position; dragging it up scrolls back.
+    let slider = point(overview.center().x, overview.top() + px(bar.slider_position + bar.slider_size / 2.));
+    cx.simulate_mouse_down(slider, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(state(cx).0, jumped, "a press on the slider does not jump");
+    cx.simulate_mouse_move(slider - point(px(0.), px(40.)), Some(MouseButton::Left), Modifiers::none());
+    cx.run_until_parked();
+    let dragged = state(cx).0;
+    assert!(dragged < jumped, "dragging the slider up scrolls up: {dragged} < {jumped}");
+    cx.simulate_mouse_up(slider - point(px(0.), px(40.)), MouseButton::Left, Modifiers::none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Regression for #477: scrolling right on a longer modified line must not snap back when the shorter
+/// original side clamps `scroll.left` to 0, and vertical scrolling on one side must keep the other's `left`.
+#[gpui::test]
+fn side_by_side_diff_horizontal_scroll_does_not_snap_back_on_shorter_original(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("diff-scroll-snap-back", cx);
+    let short_lines = (1..=60).map(|i| format!("short line {i}")).collect::<Vec<_>>().join("\n");
+    let mut long_lines = vec!["x".repeat(300)];
+    long_lines.extend((2..=60).map(|i| format!("short line {i}")));
+    std::fs::write(dir.join("a.txt"), &short_lines).unwrap();
+    std::fs::write(dir.join("b.txt"), long_lines.join("\n")).unwrap();
+    let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
+    workbench.update(cx, |workbench, _| {
+        workbench.settings.lock().unwrap().update_value_derived("diffEditor.useInlineViewWhenSpaceIsLimited", Some(&json!(false))).unwrap();
+    });
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![a, b], window, cx)));
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    workbench.update(cx, |workbench, cx| {
+        let viewport = workbench.editors.viewport;
+        let modified = workbench.editors.active_mut().unwrap();
+        assert!(modified.set_scroll(0., 200., viewport), "modified line is wider than its viewport");
+        workbench.editor_scrolled(cx);
+    });
+    for _ in 0..3 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    let (orig_scroll, mod_scroll) = workbench.read_with(cx, |workbench, _| {
+        let diff = workbench.editors.active_diff().unwrap();
+        (diff.original_editor.as_ref().unwrap().scroll, diff.modified_editor.as_ref().unwrap().scroll)
+    });
+    assert_eq!(orig_scroll.left, 0., "short original side stays clamped at 0");
+    assert_eq!(mod_scroll.left, 200., "modified side must not snap back to 0");
+
+    // Scrolling the unfocused original side inside `with_code_editor` (as wheel events do) must sync `top`
+    // using each side's own viewport without clamping or resetting modified's `left`.
+    workbench.update(cx, |workbench, cx| {
+        let diff = workbench.editors.active_diff().unwrap();
+        let orig_id = diff.original_editor.as_ref().unwrap().model_id;
+        let mod_id = diff.modified_editor.as_ref().unwrap().model_id;
+        let expected_mod_vp = workbench.code_editor_viewport(mod_id);
+        let expected_orig_vp = workbench.code_editor_viewport(orig_id);
+        workbench.with_code_editor(orig_id, |workbench| {
+            assert_eq!(workbench.code_editor_viewport(orig_id), expected_orig_vp);
+            assert_eq!(workbench.code_editor_viewport(mod_id), expected_mod_vp);
+            let orig_vp = workbench.editors.viewport;
+            let original = workbench.editors.active_mut().unwrap();
+            assert!(original.set_scroll(100., original.scroll.left, orig_vp));
+            workbench.editor_scrolled(cx);
+        });
+    });
+    for _ in 0..2 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    let (orig_scroll, mod_scroll) = workbench.read_with(cx, |workbench, _| {
+        let diff = workbench.editors.active_diff().unwrap();
+        (diff.original_editor.as_ref().unwrap().scroll, diff.modified_editor.as_ref().unwrap().scroll)
+    });
+    assert_eq!((orig_scroll.top, mod_scroll.top), (100., 100.), "vertical scroll stays synced");
+    assert_eq!((orig_scroll.left, mod_scroll.left), (0., 200.), "vertical scroll on original keeps modified's horizontal scroll");
+
+    // Scrolling the modified side back left updates normally without snapping to 0.
+    workbench.update(cx, |workbench, cx| {
+        let viewport = workbench.editors.viewport;
+        let modified = workbench.editors.active_mut().unwrap();
+        assert!(modified.set_scroll(modified.scroll.top, 50., viewport));
+        workbench.editor_scrolled(cx);
+    });
+    for _ in 0..2 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    let (orig_scroll, mod_scroll) = workbench.read_with(cx, |workbench, _| {
+        let diff = workbench.editors.active_diff().unwrap();
+        (diff.original_editor.as_ref().unwrap().scroll, diff.modified_editor.as_ref().unwrap().scroll)
+    });
+    assert_eq!((orig_scroll.left, mod_scroll.left), (0., 50.));
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

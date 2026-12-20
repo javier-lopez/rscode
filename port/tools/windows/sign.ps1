@@ -2,15 +2,15 @@ param([Parameter(Mandatory)][ValidateSet('app', 'setup')][string]$Stage)
 $ErrorActionPreference = 'Stop'
 if (!$env:CERTUM_EMAIL -or !$env:CERTUM_OTP) { throw 'Missing Certum environment secrets' }
 
-$files = foreach ($arch in 'x64', 'arm64') {
-    $pattern = if ($Stage -eq 'app') { "native/target/RSCode-win32-$arch/rscode.exe" }
-               else { "release/$arch/RSCodeUserSetup-$arch-*.exe" }
+$patterns = if ($Stage -eq 'app') { 'native/target/RSCode-win32-x64/rscode.exe' }
+            else { 'release/x64/RSCodeUserSetup-x64-*.exe', 'release/x64/RSCodeSystemSetup-x64-*.exe' }
+$files = @(foreach ($pattern in $patterns) {
     $match = @(Get-Item $pattern)
-    if ($match.Count -ne 1) { throw "Expected one $arch $Stage" }
+    if ($match.Count -ne 1) { throw "Expected one x64 artifact for $pattern" }
     $match[0].FullName
-}
+})
 
-# One login per batch. Do not expose the cached signing session to packaging tools.
+# Keep the cached signing session local to this step.
 $env:XDG_RUNTIME_DIR = Join-Path $env:RUNNER_TEMP (New-Guid).ToString()
 try {
     & ./signer/ssign.exe --name RSCode @files
@@ -18,6 +18,7 @@ try {
 } finally {
     if (Test-Path $env:XDG_RUNTIME_DIR) { Remove-Item -Recurse -Force $env:XDG_RUNTIME_DIR }
 }
+# Verify both outputs independently; the signer uses one session for the setup batch.
 foreach ($file in $files) {
     $signature = Get-AuthenticodeSignature -LiteralPath $file
     if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) {

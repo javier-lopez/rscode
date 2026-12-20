@@ -3,11 +3,9 @@
 //! ending with it.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use config::workspace::Workspace;
-use exthost::Waker;
+use exthost::HostShutdown;
 use exthost::extension_development::{ExtensionDevelopment, ExtensionHostDebug};
 use futures::channel::oneshot;
 use gpui::{App, Context, Window, WindowHandle};
@@ -104,12 +102,16 @@ impl Workbench {
 
     /// The window's extension host session ends once the workbench is released (its window closed); `ended` answers
     /// when the session thread is done with the window's storage.
-    pub fn watch_session_end(&mut self, closed: Arc<AtomicBool>, waker: Waker, ended: oneshot::Receiver<()>, cx: &mut Context<Self>) {
-        cx.on_release(move |_, _| {
-            closed.store(true, Ordering::Relaxed);
-            waker.wake();
-        })
-        .detach();
+    pub fn watch_session_end(&mut self, shutdown: HostShutdown, ended: oneshot::Receiver<()>, cx: &mut Context<Self>) {
+        if let Some(previous) = self.lifecycle.host_shutdown.replace(shutdown) {
+            previous.close();
+        } else {
+            cx.on_release(|workbench, _| {
+                if let Some(host) = &workbench.lifecycle.host_shutdown {
+                    host.close();
+                }
+            }).detach();
+        }
         self.lifecycle.session_ended = Some(ended);
     }
 
@@ -134,7 +136,7 @@ impl Workbench {
                 _ if forced_profile.is_forced() => forced_profile,
                 (true, Some(current)) => CliProfile { name: Some(current.name.clone()), temp: false, ..workbench.cli_profile.clone() },
                 (true, None) => workbench.cli_profile.clone(),
-                (false, _) => Default::default(),
+                (false, _) => CliProfile { disable_extensions: forced_profile.disable_extensions, disabled_extensions: forced_profile.disabled_extensions, disable_workspace_trust: forced_profile.disable_workspace_trust, ..Default::default() },
             };
             workbench.user_data_profiles.reloading = reason == ShutdownReason::Reload;
             // windowImpl.ts `reload`: an extension development window stays one, with its debug flags.
@@ -346,7 +348,8 @@ pub(crate) fn start_open_window(args: Vec<String>, cwd: PathBuf, from_dock: bool
         match last_active.filter(|_| reuse) {
             Some(handle) => {
                 let files = files.take().unwrap_or_default();
-                drop(handle.update(cx, |workbench, window, cx| workbench.relaunch(ShutdownReason::Load, Some(config::workspace::Workspace::unread(path)), files, window, cx)));
+                let config = OpenConfig { profile: profile.clone(), ..OpenConfig::default() };
+                drop(handle.update(cx, |workbench, window, cx| workbench.relaunch_with(ShutdownReason::Load, Some(config::workspace::Workspace::unread(path)), files, &config, window, cx)));
             }
             None => open_command_line_window(Some(path), files.take().unwrap_or_default(), profile.clone(), cx),
         }

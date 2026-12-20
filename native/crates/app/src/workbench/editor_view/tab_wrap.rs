@@ -3,7 +3,7 @@
 //! above the last show their tabs as the pinned tabs' own bar does (`connected-tab-upper-row`), the last row keeps the
 //! connected tabs and the editor actions at its end.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -14,6 +14,7 @@ use super::super::Workbench;
 use super::super::add_tab::AddTabPlace;
 use super::{TabRow, WRAPPED_TAB_ROW_HEIGHT};
 use super::tab_scroll::{FIT_TAB_MAX_WIDTH, TabWidth};
+use crate::contextkey::KeyContext;
 use crate::workbench::part_view::redraw_after_frame;
 
 #[cfg(test)]
@@ -248,7 +249,7 @@ impl Workbench {
 
     /// The wrapped strip: the rows above the last as the pinned tabs' bar, then the last row with the add tab button and
     /// the editor actions at its end (`.wrapping .editor-toolbars`, absolute at the bottom).
-    pub(super) fn wrapped_tab_strip(&self, (rows, slots): (Vec<Range<usize>>, Vec<TabWidth>), actions: Option<Div>, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn wrapped_tab_strip(&self, (rows, slots): (Vec<Range<usize>>, Vec<TabWidth>), actions: Option<Div>, context: &OnceCell<KeyContext>, window: &Window, cx: &mut Context<Self>) -> Div {
         let connected = self.connected_editor_tabs();
         let active = self.editors.active_index().expect("tab bars are drawn only with an editor open");
         let last = rows.len() - 1;
@@ -282,7 +283,7 @@ impl Workbench {
                     .h(px(row_height))
                     .flex()
                     .children(range.map(|index| self.measured_tab(index, index == active, row(index), slots[index], window, cx)))
-                    .when(at == last, |row| row.children(self.add_tab_button(self.editors.id, add_tab_place, window, cx)))
+                    .when(at == last, |row| row.children(self.add_tab_button(self.editors.id, add_tab_place, context, window, cx)))
                     .into_any_element()
             })
             .collect();
@@ -299,12 +300,25 @@ impl Workbench {
             .bg(if connected { self.tab_strip_background() } else { self.pill_tab_strip_background() })
             .when(connected, |strip| strip.pt(px(CONNECTED_PADDING)).pl(px(CONNECTED_PADDING)))
             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |workbench, event: &gpui::MouseDownEvent, window, cx| workbench.show_tabs_bar_context_menu(group, event.position, window, cx)))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(move |workbench, event: &gpui::MouseUpEvent, window, cx| workbench.double_click_tabs_container(group, event, window, cx)))
             // multiEditorTabsControl.ts: files dropped on the bar's empty space go after its last tab.
             .on_drop(cx.listener(move |workbench, paths: &gpui::ExternalPaths, window, cx| workbench.drop_external_paths_on_tabs(paths.paths().to_vec(), group, end, window, cx)))
             .children(bottom_line)
             .children(rows);
         // connectedEditorTabs.css `.wrapping > .editor-toolbars`: one wrapped row high, 1px above the strip's bottom.
-        let actions = actions.map(|actions| actions.absolute().right_0().bottom(px(if connected { 1. } else { 0. })).h(px(WRAPPED_TAB_ROW_HEIGHT)));
+        // actionViewItems.ts stops an action's double click, so it does not reach the tabs container.
+        let actions = actions.map(|actions| {
+            actions
+                .absolute()
+                .right_0()
+                .bottom(px(if connected { 1. } else { 0. }))
+                .h(px(WRAPPED_TAB_ROW_HEIGHT))
+                .on_mouse_up(gpui::MouseButton::Left, |event: &gpui::MouseUpEvent, _, cx| {
+                    if event.click_count == 2 {
+                        cx.stop_propagation();
+                    }
+                })
+        });
         let (strip, actions) = self.measure_tab_strip(strip, actions, height);
         self.clip_to_part_corners(strip.children(actions))
     }
