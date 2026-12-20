@@ -803,15 +803,15 @@ impl Offscreen {
             match kind {
                 gdk::ffi::GDK_MOTION_NOTIFY => {
                     let motion = &mut (*event).motion;
-                    (motion.window, motion.send_event, motion.x, motion.y, motion.x_root, motion.y_root, motion.state) = (target.to_glib_full(), 1, x, y, x, y, state);
+                    (motion.window, motion.send_event, motion.x, motion.y, motion.state) = (target.to_glib_full(), 1, x, y, state);
                 }
                 gdk::ffi::GDK_LEAVE_NOTIFY => {
                     let crossing = &mut (*event).crossing;
-                    (crossing.window, crossing.send_event, crossing.x, crossing.y, crossing.x_root, crossing.y_root) = (target.to_glib_full(), 1, x, y, x, y);
+                    (crossing.window, crossing.send_event, crossing.x, crossing.y) = (target.to_glib_full(), 1, x, y);
                 }
                 _ => {
                     let press = &mut (*event).button;
-                    (press.window, press.send_event, press.x, press.y, press.x_root, press.y_root, press.button, press.state) = (target.to_glib_full(), 1, x, y, x, y, button, state);
+                    (press.window, press.send_event, press.x, press.y, press.button, press.state) = (target.to_glib_full(), 1, x, y, button, state);
                 }
             }
             dispatch(event, false);
@@ -826,7 +826,7 @@ impl Offscreen {
         unsafe {
             let event = gdk::ffi::gdk_event_new(gdk::ffi::GDK_SCROLL);
             let scroll = &mut (*event).scroll;
-            (scroll.window, scroll.send_event, scroll.x, scroll.y, scroll.x_root, scroll.y_root, scroll.state) = (target.to_glib_full(), 1, x, y, x, y, gdk_state(modifiers));
+            (scroll.window, scroll.send_event, scroll.x, scroll.y, scroll.state) = (target.to_glib_full(), 1, x, y, gdk_state(modifiers));
             (scroll.direction, scroll.delta_x, scroll.delta_y) = (gdk::ffi::GDK_SCROLL_SMOOTH, delta_x, delta_y);
             dispatch(event, false);
         }
