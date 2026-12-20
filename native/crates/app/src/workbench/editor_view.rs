@@ -43,6 +43,7 @@ use serde_json::{Value, json};
 use font_info::EditorFont;
 
 use super::Workbench;
+use super::editor_groups::TabBar;
 use super::minimap_view::minimap_info;
 use super::search_editor_view::SEARCH_EDITOR_SCHEME;
 use super::terminal_editor::TERMINAL_EDITOR_SCHEME;
@@ -101,7 +102,7 @@ const FOLD_CONTROLS_FADE: Duration = Duration::from_millis(500);
 impl Workbench {
     /// `secondary`: the drawn secondary side when the active editor is a side by side editor; `preferences`: the drawn
     /// Settings or Keyboard Shortcuts editor when the active editor is one.
-    pub(super) fn text_editor_part(&self, secondary: Option<gpui::AnyElement>, preferences: Option<gpui::AnyElement>, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn text_editor_part(&mut self, secondary: Option<gpui::AnyElement>, preferences: Option<gpui::AnyElement>, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let editor = self.editors.pane_editor().expect("text editor part is drawn only with an editor open");
         if !self.editor_groups.drawing_inactive {
             self.schedule_unusual_line_terminators_check(editor, window, cx);
@@ -115,7 +116,7 @@ impl Workbench {
         // The title's add tab buttons and editor actions share one key context (it clones every setting's context key),
         // built when the first of them asks for it.
         let context = OnceCell::new();
-        self.measure_group_height(part)
+        let part = self.measure_group_height(part)
             .map(|part| match show_tabs {
                 "multiple" => part.child(self.tab_strip(&context, window, cx)),
                 "single" => part.child(self.single_editor_tab_title(self.active_text_editor_control().unwrap_or(editor), breadcrumbs, &context, window, cx)),
@@ -143,23 +144,46 @@ impl Workbench {
             .map(|part| match self.editors.active_diff() {
                 Some(crate::diff_editor::DiffInput { custom: Some(custom), .. }) => part.child(self.custom_editor_diff_body(custom.inline, cx)),
                 Some(diff) => part.child(self.diff_editor_body(diff, diff.modified_editor.as_ref().unwrap_or(editor), window, cx)),
-                None if self.playground_active() => part,
-                None if editor.document().scheme == super::modal_editor_group::PREFERENCES_EDITOR_SCHEME => part.children(preferences),
-                None if matches!(editor.document().scheme.as_str(), super::extension_editor::EXTENSION_EDITOR_SCHEME | super::welcome_page::WALKTHROUGH_SCHEME | super::disassembly_view::DISASSEMBLY_SCHEME) => part,
-                // A restored webview whose extension is unavailable shows its error (webview_panels.rs).
-                None if self.shows_webview(editor) && editor.document().open_error.is_none() => part.child(self.webview_editor_body(editor)),
-                None if self.editors.active_tab().is_some_and(|tab| tab.document().scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME) => part.child(self.notebook_editor_body(window, cx)),
-                None if self.editors.active_multi_diff().is_some() => part,
-                None if editor.document().scheme == TERMINAL_EDITOR_SCHEME => part.child(self.terminal_editor_body(editor, window, cx)),
-                None if editor.document().open_error.is_some() => part.child(self.editor_placeholder(cx)),
-                None => match (self.editors.active_merge(), secondary) {
-                    (Some(merge), _) => part.child(self.merge_editor_body(merge, window, cx)),
-                    (None, Some(secondary)) => part.child(self.side_by_side_body(secondary, editor, window, cx)),
-                    // The comment editor in it has the focus: it drew before the part, unfocused.
-                    (None, None) if self.editors.active().is_some_and(|active| !std::ptr::eq(active, editor)) => part.children(self.unicode_banner(editor, cx)).children(self.code_editor_area(editor, window, cx)),
-                    (None, None) => part.children(self.unicode_banner(editor, cx)).child(self.text_area(editor, window, cx).opacity(self.unfocused_editor_opacity(window))),
-                },
-            })
+                None => part,
+            });
+        if self.editors.active_diff().is_some() {
+            return part;
+        }
+        // The editor's borrow and `self`'s mutable ones alternate: each case returns before the next borrows
+        // either. The arms of one match would hold the editor's borrow over every `&mut self` call.
+        if self.playground_active() {
+            return part;
+        }
+        if editor.document().scheme == super::modal_editor_group::PREFERENCES_EDITOR_SCHEME {
+            return part.children(preferences);
+        }
+        if matches!(editor.document().scheme.as_str(), super::extension_editor::EXTENSION_EDITOR_SCHEME | super::welcome_page::WALKTHROUGH_SCHEME | super::disassembly_view::DISASSEMBLY_SCHEME) {
+            return part;
+        }
+        // A restored webview whose extension is unavailable shows its error (webview_panels.rs).
+        if self.shows_webview(editor) && editor.document().open_error.is_none() {
+            let shown_editor = (editor.document().scheme.clone(), editor.document().path.clone(), editor.model_id);
+            return part.child(self.webview_editor_body(&shown_editor, window, cx));
+        }
+        if self.editors.active_tab().is_some_and(|tab| tab.document().scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME) {
+            return part.child(self.notebook_editor_body(window, cx));
+        }
+        if self.editors.active_multi_diff().is_some() {
+            return part;
+        }
+        if editor.document().scheme == TERMINAL_EDITOR_SCHEME {
+            return part.child(self.terminal_editor_body(editor, window, cx));
+        }
+        if editor.document().open_error.is_some() {
+            return part.child(self.editor_placeholder(cx));
+        }
+        match (self.editors.active_merge(), secondary) {
+            (Some(merge), _) => part.child(self.merge_editor_body(merge, window, cx)),
+            (None, Some(secondary)) => part.child(self.side_by_side_body(secondary, editor, window, cx)),
+            // The comment editor in it has the focus: it drew before the part, unfocused.
+            (None, None) if self.editors.active().is_some_and(|active| !std::ptr::eq(active, editor)) => part.children(self.unicode_banner(editor, cx)).children(self.code_editor_area(editor, window, cx)),
+            (None, None) => part.children(self.unicode_banner(editor, cx)).child(self.text_area(editor, window, cx).opacity(self.unfocused_editor_opacity(window))),
+        }
     }
 
     /// breadcrumbsControl.ts `update`: no breadcrumbs for a resource without a file system provider (untitled, a
@@ -527,6 +551,15 @@ impl Workbench {
         self.setting("workbench.experimental.modernUI") == false
     }
 
+    /// The tab bar of a row of tabs: the pinned tabs' or the others' with two bars, else the one bar.
+    pub(super) fn tab_bar(&self, upper: bool, wrapped: bool) -> TabBar {
+        match (wrapped, upper) {
+            (false, true) => TabBar::Pinned,
+            (false, false) if self.two_tab_bars() => TabBar::Unpinned,
+            _ => TabBar::All,
+        }
+    }
+
     /// multiRowEditorTabsControl.ts `two-tab-bars`: `workbench.editor.pinnedTabsOnSeparateRow` with both sticky and
     /// other tabs in the group.
     fn two_tab_bars(&self) -> bool {
@@ -666,6 +699,7 @@ impl Workbench {
         let model_id = editor.model_id;
         let upper = matches!(row, TabRow::Upper { .. });
         let wrapped = matches!(row, TabRow::Upper { wrapped: true, .. } | TabRow::Main { wrapped: true, .. });
+        let bar = self.tab_bar(upper, wrapped);
         // tabs.css: a pill's 24px content sits in the tab's transparent border-block, 4px above it, 6px in the pinned
         // tabs' own bar and 2px in the bar below it (`two-tab-bars`).
         let pill_top = (!self.connected_editor_tabs()).then(|| match row {
@@ -841,7 +875,7 @@ impl Workbench {
             })
             .children(lock)
             .children(badge)
-            .map(|tab| self.tab_drag_and_drop(tab, self.editors.id, index, cx))
+            .map(|tab| self.tab_drag_and_drop(tab, self.editors.id, bar, index, cx))
             .on_click(cx.listener(move |workbench, event: &gpui::ClickEvent, window, cx| {
                 // Enter or Space on the focused tab opens its editor with the focus.
                 if event.is_keyboard() {
@@ -886,12 +920,13 @@ impl Workbench {
                 };
                 tab.child(div().absolute().top(px(close_top)).right(px(close_right)).when(!(active || dirty || sticky || close_focused), |close| close.opacity(0.).group_hover(tab_group.clone(), |close| close.opacity(1.))).child(close))
             });
+        let drop_line = self.tab_drop_end_line(self.editors.id, bar, index, cx);
         let slot = || match (sticky_sizing, sizing) {
             (None, tab_scroll::TabWidth::Shrink) => div().h_full().flex_initial().min_w(px(80.)),
             _ => div().h_full().flex_none(),
         };
         if !active || pill {
-            return slot().child(tab);
+            return slot().relative().child(tab).children(drop_line);
         }
         // connectedEditorTabs.css: an active tab in the upper bar is not connected to the editor, only a 24px fill inset 2px.
         // multiEditorTabsControl.ts `--tab-border-bottom-color`: the theme's active border, the connected surface where it
@@ -908,7 +943,7 @@ impl Workbench {
                 .bg(editor_background)
                 .when_some(strokes.custom_active_border_top, |fill, color| fill.border_t_1().border_color(color))
                 .when_some(active_border, |fill, color| fill.child(div().absolute().bottom_0().left(px(4.)).right(px(4.)).h(px(1.)).bg(color)));
-            return slot().relative().child(fill).child(tab);
+            return slot().relative().child(fill).child(tab).children(drop_line);
         }
         // The fill starts in the part's top border row; its caps and shoulders are cornerRadius-medium plus the stroke.
         // connectedEditorTabs.css `--modern-ui-connected-tab-active-background`, its hover variant while hovered.
@@ -924,7 +959,7 @@ impl Workbench {
         let square_corner = first && self.compact_density();
         // connectedTabClipping.ts: a fill scrolled almost out of the bar is not drawn.
         if clip.hidden {
-            return slot().child(tab);
+            return slot().relative().child(tab).children(drop_line);
         }
         // A fill cut by the bar ends in a cap at the bar's edge, drawn over the label: at the start without its border
         // beside sticky tabs (`.connected-tab-left-clipped::before`), at the end 7px inside the bar before its shoulder
@@ -969,6 +1004,7 @@ impl Workbench {
             })
             .child(shoulder(div().right(px(clip.right + 1.) - radius)).child(strip_corner().border_l_1().rounded_bl(radius)))
             .when_some(active_border, |tab, color| tab.child(div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(color)))
+            .children(drop_line)
     }
 
     /// connectedEditorTabs.css: an inactive tab's `.tab-fill` is inset 2px at the sides and reaches 1px below the tab, in
@@ -3669,11 +3705,16 @@ impl EditorMetrics {
         let font_id = text_system.resolve_font(&text_font);
         let advance = |c: char| text_system.advance(font_id, px(font_size), c).expect("a monospace font has ASCII glyphs").width.into();
         let max_digit_width = ('0'..='9').map(advance).fold(0., f32::max);
-        // fontMeasurements.ts measures U+FF4D, which the editor font lacks: shaping picks the fallback font.
-        let full_width = "\u{ff4d}";
-        let run = gpui::TextRun { len: full_width.len(), font: text_font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
-        let full_width_advance = f32::from(text_system.shape_line(full_width.into(), px(font_size), &[run], None).width);
-        crate::editor::set_full_width_columns(full_width_advance / advance('x'));
+        // The editor font lacks the chars below: shaping picks the fallback font for each.
+        let shaped = |text: &'static str| {
+            let run = gpui::TextRun { len: text.len(), font: text_font.clone(), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+            f32::from(text_system.shape_line(text.into(), px(font_size), &[run], None).width)
+        };
+        // fontMeasurements.ts measures U+FF4D for `typicalFullwidthCharacterWidth`.
+        crate::editor::set_full_width_columns(shaped("\u{ff4d}") / advance('x'));
+        // U+2705 stands in for every emoji, as the emoji font the fallback picks is monospaced; a decoration's
+        // content box takes its width (`decoration_types::ContentStyle::text_columns`).
+        crate::editor::set_emoji_columns(shaped("\u{2705}") / advance('x'));
         let digits = if line_numbers == LineNumbers::Off { 0 } else { line_count.to_string().len().max(min_chars) };
         EditorMetrics { font_family: family, font_weight: weight, font_size, line_height, char_width: advance('x'), line_numbers, line_numbers_width: (digits as f32 * max_digit_width).round(), decorations_width: DECORATIONS_WIDTH, glyph_margin: true }
     }
@@ -4562,7 +4603,7 @@ mod tests {
         }
         workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command("workbench.action.pinEditor", vec![json!({ "editorIndex": 0 })], window, cx));
         cx.run_until_parked();
-        let builds = |draw: &dyn Fn(&Workbench, &mut gpui::Window, &mut gpui::Context<Workbench>), cx: &mut VisualTestContext| {
+        let builds = |draw: &dyn Fn(&mut Workbench, &mut gpui::Window, &mut gpui::Context<Workbench>), cx: &mut VisualTestContext| {
             workbench.update_in(cx, |workbench, window, cx| {
                 KEY_CONTEXT_BUILDS.with(|builds| builds.set(0));
                 draw(workbench, window, cx);
