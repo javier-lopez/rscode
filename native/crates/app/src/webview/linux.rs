@@ -530,11 +530,19 @@ impl Offscreen {
         }
     }
 
+    fn paste(self: &Rc<Self>) {
+        if clipboard::bridged() {
+            clipboard::paste(self);
+        } else {
+            self.paste_from_gtk();
+        }
+    }
+
     /// Pastes the clipboard's image into the page when it holds one, else runs WebKit's Paste editing command.
     /// WebKitGTK before 2.54.1 hands a DOM paste event no clipboard image (`paste_events_lack_images`), so the image goes
     /// in by script: a PNG file, with the clipboard's text beside it, in a paste event dispatched at the focused element
     /// of the content frame (`paste_image_script`).
-    fn paste(self: &Rc<Self>) {
+    fn paste_from_gtk(self: &Rc<Self>) {
         if !paste_events_lack_images() {
             self.web.execute_editing_command("Paste");
             return;
@@ -632,7 +640,7 @@ impl Offscreen {
     fn send_key(self: &Rc<Self>, keystroke: &Keystroke) -> bool {
         let Some(keyval) = gdk_keyval(keystroke) else { return false };
         let Some(target) = self.web.window() else { return false };
-        if is_paste_key(keystroke) && paste_events_lack_images() {
+        if is_paste_key(keystroke) && (clipboard::bridged() || paste_events_lack_images()) {
             self.paste();
             return true;
         }
@@ -1008,7 +1016,6 @@ impl Native {
         let command = match command {
             "cut" => "Cut",
             "copy" => "Copy",
-            "paste" if clipboard::bridged() => return clipboard::paste(&self.view),
             "paste" => return self.view.paste(),
             "selectAll" => "SelectAll",
             "undo" => "Undo",
