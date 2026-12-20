@@ -47,6 +47,7 @@ mod file_actions;
 mod file_icons;
 mod product_icons;
 mod filters;
+mod full_screen;
 mod history;
 mod fuzzy_scorer;
 mod hierarchy_model;
@@ -176,7 +177,7 @@ use exthost::main_thread_storage::MainThreadStorage;
 use exthost::scan::{ScannedExtension, scan_builtin_extensions};
 use exthost::session::SessionPaths;
 use exthost::Runtime;
-use gpui::{App, Bounds, Keystroke, TitlebarOptions, Window, WindowOptions, point, prelude::*, px, size};
+use gpui::{App, Bounds, Keystroke, TitlebarOptions, Window, WindowBounds, WindowOptions, point, prelude::*, px, size};
 use gpui_platform::application;
 use serde_json::json;
 use anyhow::Context as _;
@@ -204,7 +205,6 @@ fn main() -> anyhow::Result<()> {
     }
     let runtime = if args.iter().any(|arg| arg == "--node") { Runtime::Node } else { Runtime::Bun };
     let flag_value = |flag: &str| args.iter().position(|arg| arg == flag).and_then(|i| args.get(i + 1)).cloned();
-    let startup_args = &args[if cli_start { 2 } else { 1 }..];
     // Packaged (product::BUNDLED_APP) the app files sit beside the binary's folder; run from the
     // checkout they are the VS Code tree (VSCODE_SRC, native/vscode_src.rs).
     #[cfg(target_os = "macos")]
@@ -218,13 +218,6 @@ fn main() -> anyhow::Result<()> {
     // bootstrap-node.ts `configurePortable`, before main.ts reads the user data path.
     // SAFETY: startup is still single-threaded, before launch::listen or the CLI starts any threads.
     let portable = unsafe { portable::configure(packaged) };
-    let user_data = match (argv::user_data_dir(startup_args), portable) {
-        (Some(dir), _) => PathBuf::from(dir),
-        (None, Some(portable)) => portable.join("user-data"),
-        (None, None) => default_user_data()?,
-    };
-    std::fs::create_dir_all(&user_data).with_context(|| format!("creating {}", user_data.display()))?;
-    workbench::command_line::USER_DATA.set(user_data.clone()).expect("set once");
     // process.ts `cwd()`: cli.rs passes its folder in `VSCODE_CWD`, `open` starts the app in `/`.
     let working_dir = match std::env::var_os("VSCODE_CWD") {
         Some(cwd) => PathBuf::from(cwd),
@@ -235,10 +228,12 @@ fn main() -> anyhow::Result<()> {
     }
     encoding_guess::set_app_root(&app_root);
     languages::set_app_root(&app_root);
-    treesitter::set_module_cache_directory(user_data.join("CachedData/tree-sitter"));
     if cli_start {
-        std::process::exit(cli::main(args, &user_data, &working_dir, &app_root));
+        std::process::exit(cli::main(args, &working_dir, &app_root));
     }
+    let user_data = prepare_user_data(argv::user_data_dir(&args[1..]).as_deref())?;
+    workbench::command_line::USER_DATA.set(user_data.clone()).expect("set once");
+    treesitter::set_module_cache_directory(user_data.join("CachedData/tree-sitter"));
     log_panics_to(exthost::session::window_logs_path(&user_data).parent().expect("a session folder").join("main.log"));
     if args.iter().any(|arg| arg == "--version" || arg == "-v") {
         println!("{}", cli::version_message());
@@ -283,7 +278,9 @@ fn main() -> anyhow::Result<()> {
     let positional = &parsed.positional;
     // windowsMainService.ts keeps the path as given (no realpath), so /var stays /var on macOS; a file path alone
     // opens an empty window with the file.
-    let command_line = workbench::command_line::CommandLine::from_args(&parsed, &working_dir);
+    let mut command_line = workbench::command_line::CommandLine::from_args(&parsed, &working_dir);
+    // The first start has no window to remove from: windowsMainService.ts opens the folders instead.
+    command_line.without_window();
     let workspace = command_line.workspaces.into_iter().next().map(Workspace::open).or_else(|| command_line.folder_uris.into_iter().next().map(Workspace::folder_uri));
     let files = command_line.files;
     let development = ExtensionDevelopment::from_args(&args)?;
@@ -300,7 +297,7 @@ fn main() -> anyhow::Result<()> {
     perf::mark("code/willLoadExtensions");
     let builtins = scan_system_extensions(&app_root)?;
     perf::mark("code/didScanExtensions");
-    let extensions_folder = parsed.string("extensions-dir").map_or_else(|| portable::extensions_folder(&user_data), PathBuf::from);
+    let extensions_folder = parsed.non_empty_string("extensions-dir").map_or_else(|| portable::extensions_folder(&user_data), PathBuf::from);
     #[cfg(windows)]
     configure_unc_access(&user_data, &extensions_folder);
     // code/electron-main/main.ts `initServices` makes the extensions folder; the extensions watcher watches it.
@@ -311,7 +308,7 @@ fn main() -> anyhow::Result<()> {
     let shared_storage = match extension_tests {
         true => Arc::new(Mutex::new(storage::Storage::in_memory())),
         // Port decision: in portable mode the shared data stays in `<portable>/shared-data` too.
-        false => Arc::new(Mutex::new(open_shared_storage(flag_value("--shared-data-dir").map(PathBuf::from).or_else(|| portable.map(|portable| portable.join("shared-data"))))?)),
+        false => Arc::new(Mutex::new(open_shared_storage(parsed.non_empty_string("shared-data-dir").map(PathBuf::from).or_else(|| portable.map(|portable| portable.join("shared-data"))))?)),
     };
     let cli_profile = CliProfile::from_args(&args, std::env::var("VSCODE_CLI").is_ok_and(|cli| cli == "1"));
     // app.ts: a start with a forced profile opens only its new empty window.
@@ -337,6 +334,7 @@ fn main() -> anyhow::Result<()> {
     application.run(move |cx: &mut App| {
         perf::mark("code/mainAppReady");
         workbench::accessibility::watch_assistive_apps(cx);
+        full_screen::watch_closed_windows(cx);
         #[cfg(target_os = "linux")]
         {
             webview::pump_gtk(cx);
@@ -511,10 +509,19 @@ pub(crate) fn open_window_or_log(request: WindowRequest, cx: &mut App) {
 /// workbench, as each reference window has.
 pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Workbench>> {
     let (prepared, ui) = prepare_window(request, cx)?;
-    let (options, minimized) = window_options(&prepared, ui, cx);
+    let (mut options, minimized, simple_full_screen) = window_options(&prepared, ui, cx);
+    // windowImpl.ts `setFullScreen`: restore the window first so GPUI does not open a native full-screen Space.
+    let enters_simple_full_screen = match options.window_bounds {
+        Some(WindowBounds::Fullscreen(bounds)) if simple_full_screen => {
+            options.window_bounds = Some(WindowBounds::Windowed(bounds));
+            true
+        }
+        _ => false,
+    };
     perf::mark("code/willOpenNewWindow");
     perf::mark("code/willCreateCodeWindow");
     let window = cx.open_window_sync(options, |window, cx| {
+        full_screen::prepare_window(window, simple_full_screen);
         // Once per platform window, not per workbench: the callback has no entity to end with, and a window that
         // loads another workbench (`load_in_window`) keeps it.
         workbench::title_bar_style::refresh_on_decorations_change(window);
@@ -522,6 +529,9 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
     })?;
     if minimized {
         window.update(cx, |_, window, _| window.minimize_window())?;
+    }
+    if enters_simple_full_screen {
+        window.update(cx, |_, window, _| full_screen::set_full_screen(window, true, true))?;
     }
     perf::mark("code/didCreateCodeWindow");
     Ok(window)
@@ -744,8 +754,8 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
 
 /// The platform window of a new workbench window, which reads the other windows: windowsStateHandler.ts
 /// `getNewWindowState`, a restored window's size, place and mode (`ui`), the title bar and the frame. With whether it
-/// opens minimized.
-fn window_options(prepared: &PreparedWindow, ui: Option<windows_state::UiState>, cx: &mut App) -> (WindowOptions, bool) {
+/// opens minimized and whether it uses simple full screen.
+fn window_options(prepared: &PreparedWindow, ui: Option<windows_state::UiState>, cx: &mut App) -> (WindowOptions, bool, bool) {
     let PreparedWindow { workspace, backup_folder, user_data, settings, window_decorations, extension_tests, .. } = prepared;
     // Same size as the reference capture in port/tools/reference/ref-screenshot, so pixel diffs line up.
     let mut bounds = Bounds::centered(None, size(px(1024.), px(768.)), cx);
@@ -758,10 +768,12 @@ fn window_options(prepared: &PreparedWindow, ui: Option<windows_state::UiState>,
     let ui = ui.or_else(|| windows_state::stored_ui_state(user_data, &location, open_windows.is_empty(), cx).filter(|_| !extension_tests));
     // windowsStateHandler.ts `doGetNewWindowState` for a window without a stored state: `window.newWindowDimensions`.
     let last_active = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(|handle| handle.downcast::<Workbench>());
-    let last_active_bounds = last_active.and_then(|handle| handle.update(cx, |_, window, _| window.window_bounds()).ok());
-    let default_bounds = {
+    let last_active_bounds = last_active.and_then(|handle| handle.update(cx, |_, window, _| full_screen::window_bounds(window)).ok());
+    let (default_bounds, simple_full_screen) = {
         let settings = settings.lock().unwrap();
-        windows_state::new_window_bounds(keybindings::OS, last_active_bounds, bounds, &open_windows, |key| settings.get_value(Some(key), &Overrides::default()))
+        let setting = |key: &str| settings.get_value(Some(key), &Overrides::default());
+        let simple = full_screen::uses_simple_full_screen(&setting("window.nativeFullScreen").unwrap_or_default(), &setting("window.nativeTabs").unwrap_or_default());
+        (windows_state::new_window_bounds(keybindings::OS, last_active_bounds, bounds, &open_windows, setting), simple)
     };
     // The workbench draws its own title bar, as the reference does with window.titleBarStyle custom (on Linux the
     // desktop draws it under `native`).
@@ -770,7 +782,7 @@ fn window_options(prepared: &PreparedWindow, ui: Option<windows_state::UiState>,
     // window.ts `WindowMinimumSize`.
     let window_min_size = Some(size(px(400.), px(270.)));
     let options = WindowOptions { window_bounds: Some(window_bounds), display_id, titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size, app_id: crate::app_icon::window_app_id(), icon: crate::app_icon::window_icon(), focus: !minimized, window_decorations: *window_decorations, ..Default::default() };
-    (options, minimized)
+    (options, minimized, simple_full_screen)
 }
 
 /// The workbench of a window `prepare_window` read, in a new window (`open_window`) or in one that loads again
@@ -1292,12 +1304,19 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
 }
 
-fn default_user_data() -> anyhow::Result<PathBuf> {
-    let home = home_dir().ok_or_else(|| anyhow::anyhow!("HOME or USERPROFILE is not set"))?;
-    // Artur: all user data lives in ~/.rscode, product.json `dataFolderName`.
-    let dir = home.join(".rscode");
-    move_legacy_user_data(&home.join(".vsrustium"), &dir)?;
-    std::fs::create_dir_all(&dir)?;
+fn prepare_user_data(override_dir: Option<&str>) -> anyhow::Result<PathBuf> {
+    let dir = match (override_dir, portable::data()) {
+        (Some(dir), _) => PathBuf::from(dir),
+        (None, Some(portable)) => portable.join("user-data"),
+        (None, None) => {
+            let home = home_dir().context("HOME or USERPROFILE is not set")?;
+            // Artur: all user data lives in ~/.rscode, product.json `dataFolderName`.
+            let dir = home.join(".rscode");
+            move_legacy_user_data(&home.join(".vsrustium"), &dir)?;
+            dir
+        }
+    };
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
 }
 

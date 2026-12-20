@@ -297,6 +297,55 @@ fn always_on_top_toggles_the_context_key_on_linux(cx: &mut TestAppContext) {
     assert!(!on_top(cx));
 }
 
+/// The window's GPUI full screen state, the port's (windowImpl.ts `isFullScreen`) and its `isFullscreen` key.
+fn full_screen_states(workbench: &gpui::Entity<Workbench>, window: gpui::AnyWindowHandle, cx: &mut TestAppContext) -> (bool, bool, bool) {
+    window
+        .update(cx, |_, window, cx| {
+            let mut context = crate::contextkey::KeyContext::default();
+            workbench.read(cx).host_context(window, &mut context);
+            (window.is_fullscreen(), crate::full_screen::is_full_screen(window), context["isFullscreen"] == json!(true))
+        })
+        .unwrap()
+}
+
+fn toggle_full_screen(workbench: &gpui::Entity<Workbench>, window: gpui::AnyWindowHandle, cx: &mut TestAppContext) {
+    window.update(cx, |_, window, cx| workbench.update(cx, |workbench, cx| _ = workbench.execute_command("workbench.action.toggleFullScreen", vec![], window, cx))).unwrap();
+    cx.run_until_parked();
+}
+
+/// windowImpl.ts `setFullScreen` with the default `window.nativeFullScreen`: the toggle is native full screen.
+#[gpui::test]
+fn toggle_full_screen_is_native_full_screen_by_default(cx: &mut TestAppContext) {
+    let (workbench, window) = empty_window(cx);
+    toggle_full_screen(&workbench, window, cx);
+    assert_eq!(full_screen_states(&workbench, window, cx), (true, true, true));
+    toggle_full_screen(&workbench, window, cx);
+    assert_eq!(full_screen_states(&workbench, window, cx), (false, false, false));
+}
+
+/// windowImpl.ts `setFullScreen` with `window.nativeFullScreen` off on macOS: the toggle is simple full screen
+/// (`setSimpleFullScreen`), never the native one, and `isFullscreen` follows it (rscode#393).
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn toggle_full_screen_with_native_full_screen_off_is_simple_full_screen(cx: &mut TestAppContext) {
+    let user = std::env::temp_dir().join(format!("rscode-simple-full-screen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&user);
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("settings.json"), r#"{ "window.nativeFullScreen": false }"#).unwrap();
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), user.clone(), None)));
+    let (workbench, vcx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    vcx.run_until_parked();
+    let window = vcx.update(|window, _| window.window_handle());
+    toggle_full_screen(&workbench, window, cx);
+    assert_eq!(full_screen_states(&workbench, window, cx), (false, true, true));
+    toggle_full_screen(&workbench, window, cx);
+    assert_eq!(full_screen_states(&workbench, window, cx), (false, false, false));
+    std::fs::remove_dir_all(&user).unwrap();
+}
+
 /// windowImpl.ts `load`: opening a folder in the only window loads it in that same window (`Workbench::relaunch`), so
 /// the window count never drops to zero and the app does not quit, even with `QuitMode::LastWindowClosed`.
 #[gpui::test]
@@ -564,5 +613,26 @@ fn a_window_stored_with_a_dot_keeps_its_hot_exit_backups() {
     assert_eq!(crate::backups::list(&dir.join("Backups").join(&new)).len(), 1, "the backup is under the restored window's id");
     let state = |id: &str| std::fs::read_to_string(dir.join("User/workspaceStorage").join(id).join("state.vscdb")).unwrap();
     assert_eq!((state(&old), state(&new)), ("old".into(), "new".into()), "nothing is overwritten");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// rscode#161: `--remove --folder-uri <uri> --wait` waits on the window the folder left, as upstream counts the
+/// `--folder-uri` as a path to open: no empty window opens for the marker, even with `--new-window`.
+#[gpui::test]
+fn removing_a_folder_uri_with_wait_waits_on_the_window_it_left(cx: &mut TestAppContext) {
+    let (dir, _, vfs) = local_and_vfs("cli-remove-uri-wait");
+    let uri = vfs.folders[0].uri().to_string(false);
+    let file = dir.join("w.code-workspace");
+    std::fs::write(&file, json!({ "folders": [{ "path": "p" }, { "uri": uri }] }).to_string()).unwrap();
+    open_workspace(&config::workspace::Workspace::from_file(file), cx);
+    cx.run_until_parked();
+    let marker = dir.join("marker").to_string_lossy().into_owned();
+    let args = ["", "--remove", "--folder-uri", &uri, "--new-window", "--wait", "--waitMarkerFilePath", &marker].map(String::from).to_vec();
+    cx.update(|cx| super::start_open_window(args, dir.clone(), false, true, cx));
+    cx.run_until_parked();
+    let handles = workbenches(cx);
+    assert_eq!(handles.len(), 1, "no empty window opens for the marker");
+    let markers = cx.update(|cx| handles[0].read(cx).unwrap().wait_markers.clone());
+    assert_eq!(markers, [PathBuf::from(&marker)]);
     std::fs::remove_dir_all(dir).unwrap();
 }

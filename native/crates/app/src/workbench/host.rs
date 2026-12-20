@@ -69,8 +69,8 @@ impl Workbench {
             Outcome::done()
         });
         // windowActions.ts `ToggleFullScreenAction` (Ctrl+Cmd+F, View > Appearance > Full Screen).
-        self.commands.register("workbench.action.toggleFullScreen", |_, _, window, _| {
-            window.toggle_fullscreen();
+        self.commands.register("workbench.action.toggleFullScreen", |workbench, _, window, _| {
+            crate::full_screen::toggle_full_screen(window, workbench.uses_simple_full_screen());
             Outcome::done()
         });
         // electron-browser windowActions.ts `ToggleWindowAlwaysOnTopAction`: Electron's floating window level.
@@ -95,9 +95,15 @@ impl Workbench {
         });
     }
 
+    /// windowImpl.ts `setFullScreen`: simple full screen with `window.nativeFullScreen` off on macOS, read at each toggle
+    /// as upstream reads it.
+    pub(super) fn uses_simple_full_screen(&self) -> bool {
+        crate::full_screen::uses_simple_full_screen(&self.setting("window.nativeFullScreen"), &self.setting("window.nativeTabs"))
+    }
+
     /// contextkeys.ts `IsMainWindowFullscreenContext`.
     pub(super) fn host_context(&self, window: &Window, context: &mut crate::contextkey::KeyContext) {
-        context.insert("isFullscreen".into(), Value::Bool(window.is_fullscreen()));
+        context.insert("isFullscreen".into(), Value::Bool(crate::full_screen::is_full_screen(window)));
         context.insert("isWindowAlwaysOnTop".into(), Value::Bool(is_always_on_top(window)));
     }
 
@@ -323,7 +329,7 @@ impl Workbench {
 
 /// launchMainService.ts `startOpenWindow` for a second instance's command line: without paths the last active window
 /// comes to the front (the macOS default of `window.openWithoutArgumentsInNewWindow`), or an empty window opens with
-/// `on` or `--new-window`. With paths, windowsMainService.ts `open`: `--add` folders join the last active window,
+/// `on` or `--new-window`. With paths, windowsMainService.ts `open`: `--add` folders join the last active window, `--remove` folders leave it,
 /// files open in the window whose folder holds them (`findWindowOnFile`), else there, folders and workspaces in new windows unless `--reuse-window`,
 /// `--wait` or `window.openFoldersInNewWindow` keep the first one in the last active window. `from_dock` is the
 /// `DOCK` context of Finder and the Dock, where files open in a new window too.
@@ -333,20 +339,37 @@ pub(crate) fn start_open_window(args: Vec<String>, cwd: PathBuf, from_dock: bool
         Err(error) => return eprintln!("[windows] {error}"),
     };
     let profile = CliProfile::from_args(&args, launched_from_cli);
-    let CommandLine { workspaces, folder_uris, folders_to_add, mut files, new_window, reuse_window } = CommandLine::from_args(&parsed, &cwd);
+    let mut command_line = CommandLine::from_args(&parsed, &cwd);
     let last_active = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(|window| window.downcast::<Workbench>());
+    // Without a window to remove from, `--remove` folders open (windowsMainService.ts `doOpen`).
+    if last_active.is_none() {
+        command_line.without_window();
+    }
+    let CommandLine { workspaces, folder_uris, folders_to_add, folders_to_remove, folder_uris_to_remove, mut files, new_window, reuse_window } = command_line;
     let setting = |key: &str, cx: &App| last_active.and_then(|handle| handle.read(cx).ok()).map(|workbench| workbench.setting(key));
+    // `--remove` folders leave the last active window, before any folder opens.
+    let mut removed_in_window = false;
+    if let Some(handle) = last_active.filter(|_| !folders_to_remove.is_empty() || !folder_uris_to_remove.is_empty()) {
+        removed_in_window = true;
+        drop(handle.update(cx, |workbench, window, cx| {
+            let existing = workbench.workspace().map(|workspace| workspace.folders.clone()).unwrap_or_default();
+            let to_remove = super::workspace_editing::workspace_folders_to_remove(&existing, folders_to_remove, folder_uris_to_remove);
+            workbench.remove_workspace_folders(&to_remove, false, window, cx);
+            window.activate_window();
+        }));
+    }
     // shortcut: a `--folder-uri` opens in a new window, without `window.openFoldersInNewWindow`; reuse a window when a provider-backed folder is common.
     for uri in folder_uris.iter().cloned() {
         let files = std::mem::take(&mut files);
         open_window_request(None, WindowRequest { workspace: Some(Workspace::folder_uri(uri)), files, profile: profile.clone(), ..WindowRequest::default() }, cx);
     }
-    if parsed.positional.is_empty() && !folder_uris.is_empty() {
+    if parsed.positional.is_empty() && (!folder_uris.is_empty() || (removed_in_window && files.wait_marker.is_none())) {
         return;
     }
     if parsed.positional.is_empty() {
         let in_new_window = new_window || profile.is_forced() || (!reuse_window && setting("window.openWithoutArgumentsInNewWindow", cx).is_none_or(|value| value == "on"));
-        match last_active.filter(|_| !in_new_window) {
+        // `--remove --folder-uri .. --wait`: the marker goes to the window the folders left, not to a new empty one.
+        match last_active.filter(|_| removed_in_window || !in_new_window) {
             Some(handle) => drop(handle.update(cx, |workbench, window, cx| {
                 workbench.open_command_line_files(files, None, window, cx);
                 window.activate_window();
@@ -378,6 +401,8 @@ pub(crate) fn start_open_window(args: Vec<String>, cwd: PathBuf, from_dock: bool
         (_, _, Some(value)) if value == "on" || value == "off" => value == "on",
         _ => from_dock,
     };
+    // `--wait` waits on the window the folders left, not on a new empty one: a marker alone goes there.
+    let files_in_new_window = files_in_new_window && !(removed_in_window && files.is_empty());
     let mut files = Some(files).filter(|files| !files.is_empty() || files.wait_marker.is_some());
     for (index, path) in workspaces.into_iter().enumerate() {
         let reuse = index == 0 && !folder_in_new_window;
