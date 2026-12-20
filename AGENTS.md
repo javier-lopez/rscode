@@ -35,12 +35,18 @@ Rules:
 - Remove temporary files and scripts made while working.
 - Release channel by tag: a version or tag ending in `-insider` (`v1.148.0.1-insider`) is a pre-release, published as a GitHub pre-release; one without it (`v1.148.0.1`) is latest (stable), published as GitHub's latest release.
 - Release notes follow [1.151.0.3](https://github.com/rokartur/rscode/releases/tag/v1.151.0.3), [the template](.github/RELEASE_TEMPLATE.md) and [the release checklist](docs/packaging.md#release-notes). Lead with the most important upgrade, especially changes to signing or security. Include verification instructions, highlights, direct downloads by platform and architecture, SHA-256 checksums and a full changelog grouped by topic with links to every PR and direct commit since the previous published release. Keep the comparison link alongside the in-page changelog.
-- Benchmarks by release, from the release after 1.150.0.1: each release's GitHub notes carry the `port/tools/perf/bench` table of that build against VS Code and Zed, with the commit, the date and the machine load; the README's Benchmark section holds no numbers, only a link to the notes of the latest release (`https://github.com/rokartur/rscode/releases/latest`). `port/results/project/benchmark.md` keeps the raw samples.
+- Benchmarks by release, from the release after 1.150.0.1: each release's GitHub notes carry the `port/tools/perf/bench` table of that build against VS Code, Zed, Winc and Wu, with the commit, the date and the machine load; the README's Benchmark section holds no numbers, only a link to the notes of the latest release (`https://github.com/rokartur/rscode/releases/latest`). `port/results/project/benchmark.md` keeps the raw samples.
 - `unsafe` only in `app` and `exthost`, each block under a `// SAFETY:` comment that names the fact it relies on, its file a row of the inventory in `docs/memory-safety.md`. The check: `cargo gc clippy --workspace --all-targets --locked -- -D warnings`.
 - Speed and memory are the product: the goal is the fastest editor there is, ahead of Zed on every benchmark and lowest in RAM, with every VS Code feature (`docs/performance.md`). Every change picks the design that costs the least time and memory; one that makes a measured number worse names it and why in the report.
 - No I/O and no work in proportion to the whole document or tree on the main thread in a hot path. A change to a hot path reports the numbers of its gate (`docs/performance.md`) from before and after.
 - Before writing a piece that is new to the project from scratch, read how 2 or 3 open-source projects do it, and name them with the choice in `port/notes.md`.
 - Documents cite code as a path plus a symbol, never a line number. After a rename, a move or a deleted symbol: `bun port/tools/ci/docs-check.ts`.
+
+## Orchestration
+
+The lead in the owner's thread is always the [director](.agents/profiles/director.md). Handle simple local tasks and direct commands yourself unless the owner requests the team. For issue batches, plans, implementation, investigations, audits, independent reviews, security-sensitive changes, named roles or resuming team work, follow [`$rscode-team`](.agents/skills/rscode-team/SKILL.md) and delegate the roles the task needs. See the [team guide](.agents/README.md) for examples.
+
+Only the director assigns work, requests corrections and accepts results. Each worker follows its brief and profile, reports directly to the director and never delegates. “Bez agentów” keeps all work in the current thread.
 
 ## Agent skills
 

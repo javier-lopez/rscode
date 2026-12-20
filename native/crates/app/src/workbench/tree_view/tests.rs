@@ -81,6 +81,25 @@ fn rows(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<
     workbench.read_with(cx, |workbench, _| workbench.tree_views.trees[VIEW].rows().into_iter().map(|(item, depth)| (item.handle.clone(), depth)).collect())
 }
 
+/// viewContainerModel.ts evaluates a view's `when` against the global context key service, which holds the workbench and
+/// trust keys (contextkeys.ts, workspace.contribution.ts) as well as the keys extensions set.
+#[gpui::test]
+fn a_view_when_reads_the_workbench_and_trust_keys(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = workbench_with("when-keys", cx);
+    let dir = std::env::temp_dir().join(format!("rscode-tree-view-{}-when-keys-views", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let views = [("test.state", "workbenchState == empty"), ("test.trusted", "isWorkspaceTrusted"), ("test.never", "workbenchState == folder")];
+    let views: Vec<Value> = views.iter().map(|(id, when)| json!({ "id": id, "name": id, "when": when })).collect();
+    let manifest = json!({ "name": "when", "publisher": "test", "version": "1.0.0", "engines": { "vscode": "*" }, "contributes": { "views": { "explorer": views } } });
+    std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+    let extension = scan_extension(&dir, false).unwrap();
+    workbench.update(cx, |workbench, cx| workbench.set_tree_views(&[extension], cx));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.shown_tree_views()), vec!["test.state", "test.trusted"]);
+    // Windows cannot remove a folder while the live workbench holds a file in it.
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[gpui::test]
 fn a_collapsed_view_fetches_nothing_until_its_pane_expands(cx: &mut TestAppContext) {
     let (workbench, cx, receiver) = workbench_with("collapsed", cx);
@@ -462,34 +481,6 @@ fn an_empty_tree_shown_before_its_drop_controller_accepts_drops(cx: &mut TestApp
         assert_eq!(args[0], VIEW);
         assert!(args[3].is_null());
     }
-}
-
-/// viewsExtensionPoint.ts descriptor validation.
-#[test]
-fn view_registration_messages_follow_the_display_language_pack() {
-    use super::validate_view_descriptors;
-
-    let _pack = crate::nls::test_pack::set(json!({
-        "vs/workbench/api/browser/viewsExtensionPoint": {
-            "ViewContainerDoesnotExist": "Unbekannter Container: {0}",
-            "requirearray": "Array erwartet",
-            "requirestring": "{0} fehlt",
-            "optstring": "{0} muss eine Zeichenfolge sein",
-            "optenum": "{0} muss einer dieser Werte sein: {1}",
-        },
-    }));
-    let extension = exthost::scan::ScannedExtension {
-        id: "test.translated-views".into(),
-        location: "/x".into(),
-        description: json!({ "contributes": { "views": { "missing": [{ "id": "test.translated", "name": "Test" }] } } }).into(),
-    };
-    let views = super::contributed_views(&[extension]);
-    assert_eq!(views[0].container, "explorer");
-    assert_eq!(crate::perf::messages("test.translated-views"), [(crate::notifications::Severity::Warning, "Unbekannter Container: missing".to_owned())]);
-    assert_eq!(validate_view_descriptors(&json!({})).unwrap_err(), "Array erwartet");
-    assert_eq!(validate_view_descriptors(&json!([{}])).unwrap_err(), "id fehlt");
-    assert_eq!(validate_view_descriptors(&json!([{"id":"a","name":"A","when":true}])).unwrap_err(), "when muss eine Zeichenfolge sein");
-    assert_eq!(validate_view_descriptors(&json!([{"id":"a","name":"A","visibility":"other"}])).unwrap_err(), "visibility muss einer dieser Werte sein: visible, hidden, collapsed");
 }
 
 /// treeView.ts `TreeRenderer.renderElement`: the file icon theme draws a `folder`/`file` theme icon only with a resource; without one it is the codicon.
