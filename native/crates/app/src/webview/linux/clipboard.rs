@@ -56,7 +56,7 @@ fn is_wayland(display_type: &str) -> bool {
     display_type == "GdkWaylandDisplay"
 }
 
-/// Pastes GPUI's clipboard into `view` (`Offscreen::paste_from_gtk`) at the next `sync`, which has the `App`.
+/// Pastes GPUI's clipboard into `view` (`Offscreen::paste`) at the next `sync`, which has the `App`.
 pub(super) fn paste(view: &Rc<Offscreen>) {
     PENDING.with(|pending| pending.borrow_mut().pastes.push(Rc::downgrade(view)));
     pump::nudge_pump();
@@ -83,7 +83,8 @@ pub(super) fn sync(cx: &mut App) {
     for view in pastes {
         let Some(view) = view.upgrade() else { continue };
         Mirror::set(Offer::of(cx.read_from_clipboard().as_ref()));
-        view.paste_from_gtk();
+        view.paste();
+        pump::nudge_pump();
     }
 }
 
