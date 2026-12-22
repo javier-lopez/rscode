@@ -95,6 +95,10 @@ impl Workbench {
         self.commands.register("vscode.open", |workbench, args, window, cx| workbench.execute_command("_workbench.open", args.into_iter().take(1).collect(), window, cx));
         self.commands.register("_workbench.revertAllDirty", |workbench, _, _, cx| {
             for group in workbench.editors.group_ids_mru() {
+                // A reverted untitled model closes its tabs in every group, which can remove a group still listed.
+                if group != workbench.editors.id && workbench.editors.group(group).is_none() {
+                    continue;
+                }
                 workbench.with_group(group, |workbench| {
                     let dirty = workbench.dirty_editors();
                     workbench.revert_and_close_untitled(dirty, cx);
@@ -517,7 +521,7 @@ impl Workbench {
         indices.sort_unstable();
         let mut closed = false;
         for index in indices.into_iter().rev() {
-            if self.revert_editor(index, cx) {
+            if self.revert_tab(index, cx) {
                 self.editors.close(index);
                 closed = true;
             }
@@ -525,6 +529,30 @@ impl Workbench {
         if closed {
             self.editors_changed(cx);
         }
+    }
+
+    /// `revert_editor` of the tab at `index`. A reverted untitled model disposes its input (untitledTextEditorInput.ts),
+    /// which every group closes (`onWillDispose`), a group left empty by it included (`closeEmptyGroups`): the other
+    /// groups' tabs of it close here, and true leaves the tab at `index` to the caller.
+    fn revert_tab(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        if !self.revert_editor(index, cx) {
+            return false;
+        }
+        let path = self.editors.editors[index].document().path.clone();
+        let active = self.editors.id;
+        for group in self.editors.group_ids_mru().into_iter().filter(|group| *group != active) {
+            let emptied = self.with_group(group, |workbench| {
+                let shown: Vec<usize> = workbench.editors.editors.iter().enumerate().filter(|(_, editor)| editor.document().is("untitled", &path)).map(|(index, _)| index).collect();
+                for index in shown.into_iter().rev() {
+                    workbench.editors.close(index);
+                }
+                std::mem::take(&mut workbench.editors.closed_last_editor)
+            });
+            if emptied {
+                self.close_group_if_empty(group);
+            }
+        }
+        true
     }
 
     /// editorGroupView.ts `isOpenedInOtherGroup`: another group has a tab of the same document, a diff or merge
@@ -556,7 +584,7 @@ impl Workbench {
 
     fn close_confirmed(&mut self, dirty: &[usize], indices: &[usize], cx: &mut Context<Self>) {
         for index in dirty {
-            self.revert_editor(*index, cx);
+            self.revert_tab(*index, cx);
         }
         for &index in indices.iter().rev() {
             self.editors.close(index);
