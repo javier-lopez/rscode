@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use futures::channel::oneshot;
@@ -99,6 +99,13 @@ impl Workbench {
                     let dirty = workbench.dirty_editors();
                     workbench.revert_and_close_untitled(dirty, cx);
                 });
+            }
+            let without_tab: Vec<(String, PathBuf)> = workbench.dirty_models_without_tab().map(|model| (model.document().scheme.clone(), model.document().path.clone())).collect();
+            if !without_tab.is_empty() {
+                for (scheme, path) in without_tab {
+                    workbench.revert_model_without_tab(&scheme, &path, cx);
+                }
+                workbench.editors_changed(cx);
             }
             workbench.revert_dirty_notebooks(cx);
             Outcome::done()
@@ -215,6 +222,26 @@ impl Workbench {
             }
         }
         dirty
+    }
+
+    /// The modified text models no tab holds: an untitled document an extension created with text and has not shown,
+    /// a file edited only in a diff editor's side. `workingCopyService.modifiedWorkingCopies` holds them with the
+    /// tabs' working copies, so the shutdown asks about, saves and reverts them too.
+    pub(super) fn dirty_models_without_tab(&self) -> impl Iterator<Item = &crate::editor::OpenEditor> {
+        self.editors.models.iter().filter(|model| super::backup_tracker::tracked(model) && model.is_dirty())
+    }
+
+    /// `workingCopy.revert` of a model no tab holds: a file reads its file again; an untitled model is emptied and
+    /// disposed, as `do_save_as` disposes it.
+    pub(super) fn revert_model_without_tab(&mut self, scheme: &str, path: &Path, cx: &mut Context<Self>) {
+        if scheme != "untitled" {
+            if let Err(error) = self.revert_text_file(scheme, path, cx) {
+                self.notify_error(error);
+            }
+            return;
+        }
+        self.revert_untitled(path, cx);
+        self.editors.models.retain(|model| !model.document().is("untitled", path));
     }
 
     /// The editors of `group` in tab order, the active group's included.
