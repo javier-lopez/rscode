@@ -1111,6 +1111,10 @@ pub(super) fn keystroke(data: &Value) -> Option<Keystroke> {
         letter.to_ascii_lowercase()
     } else if let Some(digit) = code.strip_prefix("Digit") {
         digit.to_owned()
+    } else if key != "Delete"
+        && let Some(operator @ ("Add" | "Subtract" | "Multiply" | "Divide" | "Decimal")) = code.strip_prefix("Numpad")
+    {
+        operator.to_ascii_lowercase()
     } else {
         match key {
             "ArrowUp" => "up".into(),
@@ -1157,6 +1161,23 @@ mod tests {
         assert_eq!(parsed(event("ArrowUp", "ArrowUp", false, false)), Some("up".into()));
         assert_eq!(parsed(event("Escape", "Escape", false, false)), Some("escape".into()));
         assert_eq!(parsed(event("Shift", "ShiftLeft", false, true)), None);
+    }
+
+    /// GPUI on Linux names the keypad's operators so, which `Chord::from_keystroke` reads as `numpad_add` and the like.
+    #[test]
+    fn maps_the_keypad_s_operators_to_their_own_keys() {
+        let chord = |key: &str, code: &str| crate::keybindings::Chord::from_keystroke(&keystroke(&json!({ "key": key, "code": code, "ctrlKey": true })).unwrap());
+        for (key, code, binding) in [
+            ("+", "NumpadAdd", "ctrl+numpad_add"),
+            ("-", "NumpadSubtract", "ctrl+numpad_subtract"),
+            ("*", "NumpadMultiply", "ctrl+numpad_multiply"),
+            ("/", "NumpadDivide", "ctrl+numpad_divide"),
+            (".", "NumpadDecimal", "ctrl+numpad_decimal"),
+            ("Delete", "NumpadDecimal", "ctrl+delete"),
+            ("-", "Minus", "ctrl+-"),
+        ] {
+            assert_eq!(vec![chord(key, code)], crate::keybindings::parse_keybinding(binding), "{code}");
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ use base64::Engine;
 use futures::channel::oneshot;
 use futures::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use gpui::{
-    AnyWindowHandle, App, Bounds, ContentMask, DevicePixels, DispatchPhase, DynamicTexture, Hitbox, HitboxBehavior, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollEvent,
+    AnyWindowHandle, App, Bounds, ContentMask, DevicePixels, DispatchPhase, DynamicTexture, Hitbox, HitboxBehavior, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, ScrollDelta, ScrollEvent, TouchPhase,
     Window, canvas, point, prelude::*, px, size,
 };
 use gtk::glib::translate::{FromGlibPtrFull, ToGlibPtr};
@@ -362,6 +362,10 @@ struct OffscreenState {
     control: bool,
     hovered: bool,
     pressed: bool,
+    /// The scale of the touchpad pinch going on (`pinch`): it outlives a frame's listeners.
+    pinch_scale: Option<f32>,
+    /// The wheel delta of its last update, for the view the pinch is over.
+    pinch_wheel: Option<f64>,
     /// Where the view sits in GPUI's X window, for GTK's popups; `None` off X11.
     anchor: Option<Anchor>,
     /// The view's origin on the screen, in GDK pixels, for the root coordinates of its pointer events
@@ -400,6 +404,18 @@ impl OffscreenState {
     /// document has one focused iframe. A view not placed yet has no window to share.
     fn loses_keyboard_to(&self, taker: &OffscreenState) -> bool {
         self.keyboard && self.window.is_some() && self.window == taker.window
+    }
+
+    /// Follows a pinch update to its wheel delta: GPUI gives the change of the gesture's scale, which starts at 1.
+    fn pinch(&mut self, phase: TouchPhase, delta: f32) {
+        if phase == TouchPhase::Started {
+            self.pinch_scale = None;
+        }
+        let scale = self.pinch_scale.unwrap_or(1.);
+        self.pinch_wheel = self.size.and_then(|(_, height)| pinch_wheel_delta(scale, delta, height));
+        if self.pinch_wheel.is_some() {
+            self.pinch_scale = Some(scale + delta);
+        }
     }
 }
 
@@ -707,6 +723,19 @@ impl Offscreen {
             }
             view.send_pointer(gdk_pointer(Pointer::Up { button: event.button }, event.modifiers), event.position - origin);
         });
+        // Chromium hands a page a touchpad pinch as Ctrl+wheel events (touchpad_pinch_event_queue.cc), which PDF.js
+        // zooms by (`isPinchToZoom`); WebKitGTK would zoom the whole page instead.
+        let (view, tracked) = (self.clone(), self.clone());
+        on_pinch(
+            window,
+            hitboxes.clone(),
+            move |event| tracked.state.borrow_mut().pinch(event.phase, event.delta),
+            move |event| {
+                let Some(y) = view.state.borrow_mut().pinch_wheel.take() else { return };
+                view.sync_control(event.modifiers);
+                view.send_scroll(event.position - origin, 0., y, gpui::Modifiers { control: true, ..event.modifiers });
+            },
+        );
         let (view, boxes) = (self.clone(), hitboxes);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !over(&boxes, window) {
@@ -1145,6 +1174,20 @@ fn gdk_state(modifiers: gpui::Modifiers) -> u32 {
 
 /// The GDK key value of `keystroke`: the character it types unless a command modifier is held, else its key's.
 fn gdk_keyval(keystroke: &Keystroke) -> Option<u32> {
+    // GPUI names the keypad's operators by their keysym less `kp_` (platform.rs `keystroke_from_xkb`): their own key
+    // values, which type the same character and give the page the keypad's `code` and `keyCode` (PDF.js zooms on
+    // Ctrl and the keypad's +, rscode#1218).
+    let keypad = match keystroke.key.as_str() {
+        "add" => Some("KP_Add"),
+        "subtract" => Some("KP_Subtract"),
+        "multiply" => Some("KP_Multiply"),
+        "divide" => Some("KP_Divide"),
+        "decimal" => Some("KP_Decimal"),
+        _ => None,
+    };
+    if let Some(name) = keypad {
+        return keyval_from_name(name);
+    }
     let modifiers = keystroke.modifiers;
     let command = modifiers.control || modifiers.alt || modifiers.platform;
     let mut chars = keystroke.key_char.as_deref().filter(|_| !command).unwrap_or(&keystroke.key).chars();
@@ -1239,6 +1282,20 @@ fn keyval_from_name(name: &str) -> Option<u32> {
     // SAFETY: a pure lookup of a NUL-terminated name.
     let keyval = unsafe { gdk::ffi::gdk_keyval_from_name(name.as_ptr()) };
     (keyval != 0xff_ffff).then_some(keyval)
+}
+
+/// Runs `track` for each pinch update in the window, wherever it is, and `pinch` for one over `hitboxes`, the view's,
+/// which GPUI then sees no more. Tracking takes the capture phase, which another view that keeps the update does not end:
+/// the gesture may come over this one later, and its scale goes on meanwhile.
+fn on_pinch(window: &mut Window, hitboxes: Rc<Vec<Hitbox>>, track: impl Fn(&PinchEvent) + 'static, pinch: impl Fn(&PinchEvent) + 'static) {
+    window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+        if phase == DispatchPhase::Capture {
+            track(event);
+        } else if hitboxes.iter().any(|hitbox| hitbox.is_hovered(window)) {
+            cx.stop_propagation();
+            pinch(event);
+        }
+    });
 }
 
 /// Runs `press` for a press over `hitboxes`, the view's, which GPUI then sees no more. No GPUI element keeps the focus
@@ -1747,6 +1804,16 @@ fn is_own_connection(table: &str, client: SocketAddrV4, proxy_port: u16, uid: u3
     })
 }
 
+/// The GDK smooth delta of the Ctrl+wheel Chromium sends for a pinch that changes the gesture's scale from `scale`
+/// by `delta`: a wheel `deltaY` of `-100 * ln(ratio)` pixels (`touchpad_pinch_event_queue.cc`, the sign the DOM sees),
+/// which PDF.js turns back into the ratio (`Math.exp(-deltaY / 100)`). `height` is the view's, in GTK pixels.
+fn pinch_wheel_delta(scale: f32, delta: f32, height: i32) -> Option<f64> {
+    // The page's `deltaY` per GDK smooth unit (WebKitGTK's `Scrollbar::pixelsPerLineStep`).
+    let page_pixels_per_unit = f64::from(height).powf(2. / 3.).trunc();
+    let ratio = f64::from(scale + delta) / f64::from(scale);
+    (delta != 0. && ratio.is_finite() && ratio > 0.).then(|| -100. * ratio.ln() / page_pixels_per_unit)
+}
+
 /// gpui_platform_linux's `SCROLL_LINES`: the lines GPUI's X11 and Wayland backends scroll per wheel notch.
 const GPUI_LINES_PER_NOTCH: f64 = 3.;
 
@@ -1770,6 +1837,51 @@ mod tests {
     use gtk::gdk;
 
     use super::{GdkPointer, OffscreenState, Pointer, ProxyAuth, authorize_proxy_client, gdk_pointer, is_own_connection, proxy_credentials, read_image, unpremultiply_bgra};
+
+    /// A pinch reaches the page as Chromium's Ctrl+wheel: zooming in by 10% is a `deltaY` of -100 * ln 1.1, whatever the
+    /// view's height, which WebKitGTK scales a GDK unit by (44 pixels in a view 300 high, 106 in one 1100 high).
+    #[test]
+    fn a_pinch_is_a_wheel_delta_of_the_scale_s_log() {
+        for (height, page_pixels_per_unit) in [(300, 44.), (1100, 106.)] {
+            let page_delta = |scale: f32, delta: f32| super::pinch_wheel_delta(scale, delta, height).map(|delta| delta * page_pixels_per_unit);
+            assert!((page_delta(1., 0.1).unwrap() - (-100. * 1.1_f64.ln())).abs() < 1e-4, "height {height}");
+            assert!((page_delta(2., -1.).unwrap() - (100. * 2_f64.ln())).abs() < 1e-4, "halving the scale zooms out");
+            assert_eq!(page_delta(1., 0.), None);
+            assert_eq!(page_delta(1., -1.), None);
+        }
+    }
+
+    /// The view keeps the scale between updates, so the page redrawing in between changes nothing: 1 to 2 and back
+    /// cancels out, and the next pinch starts at 1 again.
+    #[test]
+    fn a_pinch_goes_on_from_the_scale_it_reached() {
+        use gpui::TouchPhase;
+        let mut state = OffscreenState { size: Some((800, 660)), ..OffscreenState::default() };
+        let pinch = |state: &mut OffscreenState, phase, delta| {
+            state.pinch(phase, delta);
+            state.pinch_wheel.take()
+        };
+        // An update without its start, of a gesture older than the view, goes from 1 too.
+        let zoom_in = pinch(&mut state, TouchPhase::Moved, 1.).unwrap();
+        let zoom_out = pinch(&mut state, TouchPhase::Moved, -1.).unwrap();
+        assert!(zoom_in < 0. && (zoom_in + zoom_out).abs() < 1e-9, "{zoom_in} {zoom_out}");
+        pinch(&mut state, TouchPhase::Moved, 2.);
+        assert_eq!(pinch(&mut state, TouchPhase::Started, 0.), None);
+        assert_eq!(pinch(&mut state, TouchPhase::Moved, 1.), Some(zoom_in));
+    }
+
+    /// The keypad's operators press their own GDK keys, with or without Ctrl; other keys as before.
+    #[test]
+    fn keypad_operators_press_their_own_gdk_keys() {
+        fn keyval(text: &'static str) -> Option<u32> {
+            super::gdk_keyval(&gpui::Keystroke::parse(text).unwrap())
+        }
+        let name = |name: &str| super::keyval_from_name(name).unwrap();
+        assert_eq!(keyval("ctrl-add"), Some(name("KP_Add")));
+        assert_eq!(keyval("subtract"), Some(name("KP_Subtract")));
+        assert_eq!(keyval("ctrl-="), Some(name("equal")));
+        assert_eq!(keyval("ctrl--"), Some(name("minus")));
+    }
 
     /// One GPUI wheel notch (three lines) is one GDK notch, which WebKitGTK scrolls about 76 pixels.
     #[test]
