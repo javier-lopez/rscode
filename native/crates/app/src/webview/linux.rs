@@ -667,14 +667,22 @@ impl Offscreen {
         self.read_root_origin((window.bounds().origin, parent, position));
     }
 
-    /// Reads the view's origin on the screen when it sits at a new `place`. Through the anchor GDK answers it with a
-    /// round trip to X (`XTranslateCoordinates`), once here rather than for every pointer event (`set_root_coords`).
-    /// A move of GPUI's window reaches the events from the next frame on.
+    /// Keeps the view's origin on the screen for a new `place`. Through the anchor GDK answers it with a round trip to X
+    /// (`XTranslateCoordinates`), made here for a new window or window origin rather than for every pointer event
+    /// (`set_root_coords`). A view that only moved in its window, as a notebook's does on every frame of a scroll, shifts
+    /// the origin it has. A move of GPUI's window reaches the events from the next frame on.
     fn read_root_origin(&self, place: RootPlace) {
         let mut state = self.state.borrow_mut();
         if state.anchor.is_none() {
             state.root_origin = None;
-        } else if state.root_origin.is_none_or(|(read, _)| read != place) {
+        } else if let Some((read, (x, y))) = &mut state.root_origin
+            && (read.0, read.1) == (place.0, place.1)
+        {
+            let scale = f64::from(self.window.scale_factor());
+            *x += f64::from(place.2.0 - read.2.0) / scale;
+            *y += f64::from(place.2.1 - read.2.1) / scale;
+            *read = place;
+        } else {
             let origin = self.web.window().map(|view| view.root_coords(0, 0));
             state.root_origin = origin.map(|(x, y)| (place, (f64::from(x), f64::from(y))));
         }
@@ -2108,6 +2116,37 @@ mod tests {
         };
         assert_eq!(root, (f64::from(origin_x) + 10., f64::from(origin_y) + 20.));
         assert_eq!(requests, 0, "X requests for one event's root coordinates");
+    }
+
+    /// A notebook's view moves in its window on every frame of a scroll: its root origin follows without a round trip to
+    /// X, and is what GDK answers there. A move of the window is read from X.
+    #[test]
+    fn a_view_scrolled_in_its_window_asks_x_nothing_for_its_root_origin() {
+        use gtk::gdk;
+        use gtk::glib::translate::ToGlibPtr;
+        use gtk::prelude::*;
+
+        if !in_gtk_child("a_view_scrolled_in_its_window_asks_x_nothing_for_its_root_origin") {
+            return;
+        }
+        let (connection, _) = x11rb::xcb_ffi::XCBConnection::connect(None).unwrap();
+        let (view, parent) = anchored_view(&connection, (37, 53));
+        let display = gdk::Display::default().unwrap().downcast::<gdkx11::X11Display>().unwrap();
+        // SAFETY: GDK's own Xlib connection, read only.
+        let next_request = || unsafe { x11::xlib::XNextRequest(gdkx11::ffi::gdk_x11_display_get_xdisplay(display.to_glib_none().0)) };
+        let requests_at = |window_x: f32, position| {
+            let before = next_request();
+            view.read_root_origin((gpui::point(gpui::px(window_x), gpui::px(0.)), parent, position));
+            next_request() - before
+        };
+        requests_at(0., (37, 53));
+        for position in [(37, -640), (40, 12)] {
+            view.state.borrow_mut().anchor.as_mut().unwrap().move_to(position);
+            assert_eq!(requests_at(0., position), 0, "X requests for a view at {position:?}");
+            let (x, y) = view.web.window().unwrap().root_coords(0, 0);
+            assert_eq!(view.state.borrow().root_origin.unwrap().1, (f64::from(x), f64::from(y)), "a view at {position:?}");
+        }
+        assert!(requests_at(5., (40, 12)) > 0, "a moved window is read from X");
     }
 
     #[test]
